@@ -1,0 +1,496 @@
+"""
+RAG Engine - Main orchestrator for document ingestion and question answering
+Integrates SQLite, embeddings, and LLM with hybrid search
+"""
+import os
+import hashlib
+import threading
+from pathlib import Path
+from typing import List, Dict, Any, Optional, Callable, Tuple
+from dataclasses import dataclass
+from loguru import logger
+
+from src.core.sqlite_manager import SQLiteManager, Document, Chunk, ChatMessage
+from src.core.embedded_llm import EmbeddedLLM
+from src.core.embedded_embeddings import EmbeddedEmbeddings
+
+
+@dataclass
+class Source:
+    """Source citation"""
+    document: str
+    page: Optional[int]
+    content: str
+    score: float
+
+
+@dataclass
+class RAGResponse:
+    """RAG query response"""
+    question: str
+    answer: str
+    sources: List[Source]
+    cancelled: bool = False
+
+
+class RAGEngine:
+    """
+    Main RAG engine - singleton, thread-safe
+
+    Features:
+    - Document ingestion with chunking and embedding
+    - Hybrid search (FTS5 BM25 + cosine similarity via RRF)
+    - LLM generation with streaming and cancel support
+    - Chat session management
+    """
+
+    _instance = None
+    _lock = threading.Lock()
+
+    def __new__(cls):
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __init__(self):
+        if hasattr(self, '_initialized'):
+            return
+
+        self._initialized = True
+
+        # Initialize components
+        self.db = SQLiteManager()
+        self.llm = EmbeddedLLM()
+        self.embeddings = EmbeddedEmbeddings()
+
+        # Configuration (defaults)
+        self.chunk_size = 512
+        self.chunk_overlap = 50
+        self.top_k = 20
+        self.similarity_threshold = 0.3
+        self.temperature = 0.3
+        self.max_tokens = 512
+
+        logger.info("RAG Engine initialized")
+
+    def initialize_models(self,
+                         llm_model: str = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+                         embedding_model: str = "BAAI/bge-small-en-v1.5",
+                         n_ctx: int = 2048,
+                         verbose: bool = False):
+        """
+        Initialize LLM and embedding models
+
+        Args:
+            llm_model: GGUF model filename
+            embedding_model: Embedding model name
+            n_ctx: LLM context window
+            verbose: Enable verbose logging
+
+        Raises:
+            FileNotFoundError: If models not found in local directory
+        """
+        logger.info("Initializing models...")
+
+        # Initialize embedding model first (faster)
+        try:
+            self.embeddings.initialize(model_name=embedding_model)
+        except Exception as e:
+            logger.error(f"Failed to initialize embedding model: {e}")
+            raise
+
+        # Initialize LLM
+        try:
+            self.llm.initialize(
+                model_name=llm_model,
+                n_ctx=n_ctx,
+                verbose=verbose
+            )
+        except Exception as e:
+            logger.error(f"Failed to initialize LLM: {e}")
+            raise
+
+        logger.info("All models initialized successfully")
+
+    def is_ready(self) -> bool:
+        """Check if engine is ready (models loaded)"""
+        return self.llm.is_initialized() and self.embeddings.is_initialized()
+
+    # === Document Ingestion ===
+
+    def ingest_document(self,
+                       file_path: str,
+                       progress_callback: Optional[Callable[[str, float], None]] = None) -> Tuple[int, int]:
+        """
+        Ingest a document: load → chunk → embed → store
+
+        Args:
+            file_path: Path to document
+            progress_callback: Optional callback(message, progress_0_to_1)
+
+        Returns:
+            (document_id, chunks_count)
+
+        Raises:
+            FileNotFoundError: If file doesn't exist
+            ValueError: If unsupported file type
+        """
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"File not found: {file_path}")
+
+        file_path = os.path.abspath(file_path)
+        filename = Path(file_path).name
+        file_type = Path(file_path).suffix.lower().lstrip('.')
+        file_size = os.path.getsize(file_path)
+
+        logger.info(f"Ingesting document: {filename}")
+
+        # Progress: 0% - Starting
+        if progress_callback:
+            progress_callback(f"Loading {filename}...", 0.0)
+
+        # 1. Load document
+        try:
+            from src.ingestion.document_loader import DocumentLoader
+            loader = DocumentLoader()
+            doc_text = loader.load_file(file_path)
+        except Exception as e:
+            logger.error(f"Failed to load document: {e}")
+            # Store error in database
+            doc_hash = self._compute_hash(file_path)
+            doc = Document(
+                id=None,
+                filename=filename,
+                file_path=file_path,
+                file_type=file_type,
+                file_size=file_size,
+                doc_hash=doc_hash,
+                page_count=None,
+                status='error',
+                error_message=str(e),
+                created_at=None,
+                indexed_at=None
+            )
+            doc_id = self.db.add_document(doc)
+            raise
+
+        # Progress: 20% - Loaded
+        if progress_callback:
+            progress_callback(f"Chunking {filename}...", 0.2)
+
+        # 2. Chunk document
+        try:
+            from src.ingestion.chunker import SemanticChunker
+            chunker = SemanticChunker(
+                chunk_size=self.chunk_size,
+                overlap=self.chunk_overlap
+            )
+            text_chunks = chunker.chunk(doc_text)
+        except Exception as e:
+            logger.error(f"Failed to chunk document: {e}")
+            raise
+
+        logger.info(f"Created {len(text_chunks)} chunks")
+
+        # Progress: 40% - Chunked
+        if progress_callback:
+            progress_callback(f"Embedding {filename}...", 0.4)
+
+        # 3. Generate embeddings
+        try:
+            chunk_texts = [chunk.text for chunk in text_chunks]
+            embeddings = self.embeddings.embed_documents(chunk_texts, batch_size=32)
+        except Exception as e:
+            logger.error(f"Failed to generate embeddings: {e}")
+            raise
+
+        # Progress: 70% - Embedded
+        if progress_callback:
+            progress_callback(f"Storing {filename}...", 0.7)
+
+        # 4. Store in database
+        doc_hash = self._compute_hash(file_path)
+
+        # Add document record
+        doc = Document(
+            id=None,
+            filename=filename,
+            file_path=file_path,
+            file_type=file_type,
+            file_size=file_size,
+            doc_hash=doc_hash,
+            page_count=None,  # TODO: Extract from PDF metadata
+            status='processing',
+            error_message=None,
+            created_at=None,
+            indexed_at=None
+        )
+
+        doc_id = self.db.add_document(doc)
+
+        # Add chunks with embeddings
+        db_chunks = []
+        for idx, (text_chunk, embedding) in enumerate(zip(text_chunks, embeddings)):
+            chunk = Chunk(
+                id=None,
+                document_id=doc_id,
+                page=text_chunk.metadata.get('page'),
+                chunk_index=idx,
+                content=text_chunk.text,
+                token_count=text_chunk.metadata.get('token_count', len(text_chunk.text) // 4),
+                embedding=embedding
+            )
+            db_chunks.append(chunk)
+
+        self.db.add_chunks(db_chunks)
+
+        # Update document status
+        self.db.update_document_status(doc_id, 'indexed')
+
+        # Progress: 100% - Complete
+        if progress_callback:
+            progress_callback(f"Indexed {filename}", 1.0)
+
+        logger.info(f"Document ingested successfully: {filename} ({len(db_chunks)} chunks)")
+
+        return doc_id, len(db_chunks)
+
+    def _compute_hash(self, file_path: str) -> str:
+        """Compute SHA256 hash of file (first 8 chars)"""
+        hasher = hashlib.sha256()
+        with open(file_path, 'rb') as f:
+            # Read in chunks to handle large files
+            for chunk in iter(lambda: f.read(4096), b''):
+                hasher.update(chunk)
+        return hasher.hexdigest()[:8]
+
+    # === Query & Search ===
+
+    def query(self,
+             question: str,
+             session_id: Optional[int] = None,
+             top_k: Optional[int] = None,
+             temperature: Optional[float] = None,
+             max_tokens: Optional[int] = None,
+             cancel_event: Optional[threading.Event] = None,
+             stream_callback: Optional[Callable[[str], None]] = None) -> RAGResponse:
+        """
+        Answer a question using RAG pipeline
+
+        Pipeline:
+        1. Embed query
+        2. Hybrid search (FTS5 BM25 + cosine similarity via RRF)
+        3. Filter by similarity threshold
+        4. Build prompt with context
+        5. Generate answer with LLM (streaming)
+        6. Store in chat history (if session_id provided)
+
+        Args:
+            question: User question
+            session_id: Chat session ID (optional, for history)
+            top_k: Number of chunks to retrieve
+            temperature: LLM temperature
+            max_tokens: Max tokens to generate
+            cancel_event: Cancel flag
+            stream_callback: Token stream callback
+
+        Returns:
+            RAGResponse with answer and sources
+        """
+        if not self.is_ready():
+            raise RuntimeError("RAG engine not ready. Initialize models first.")
+
+        top_k = top_k or self.top_k
+        temperature = temperature or self.temperature
+        max_tokens = max_tokens or self.max_tokens
+
+        logger.info(f"Query: {question[:100]}...")
+
+        # 1. Embed query
+        try:
+            query_embedding = self.embeddings.embed_query(question)
+        except Exception as e:
+            logger.error(f"Failed to embed query: {e}")
+            raise
+
+        # 2. Hybrid search (FTS5 BM25 + cosine similarity via RRF)
+        try:
+            # Try hybrid search first
+            search_results = self.db.search_hybrid(
+                query=question,
+                query_embedding=query_embedding,
+                top_k=top_k,
+                bm25_weight=0.5  # Equal weighting for BM25 and cosine
+            )
+
+            # Fallback to cosine-only if FTS5 fails
+            if not search_results:
+                logger.warning("Hybrid search returned no results, falling back to cosine-only")
+                search_results = self.db.search_cosine_only(
+                    query_embedding=query_embedding,
+                    top_k=top_k,
+                    threshold=self.similarity_threshold
+                )
+
+        except Exception as e:
+            logger.error(f"Search failed: {e}")
+            # Fallback to cosine-only
+            search_results = self.db.search_cosine_only(
+                query_embedding=query_embedding,
+                top_k=top_k,
+                threshold=self.similarity_threshold
+            )
+
+        logger.info(f"Retrieved {len(search_results)} chunks")
+
+        # 3. Use search results directly (RRF already ranked them)
+        # Note: Don't apply similarity threshold to hybrid RRF scores (different scale than cosine)
+        if not search_results:
+            # No relevant information found
+            answer = "I don't have enough relevant information in the documents to answer this question."
+            sources = []
+
+            response = RAGResponse(
+                question=question,
+                answer=answer,
+                sources=sources,
+                cancelled=False
+            )
+
+            # Store in chat history
+            if session_id:
+                self._store_chat_message(session_id, question, answer, sources)
+
+            return response
+
+        # 4. Build prompt with context
+        prompt = self.llm.build_rag_prompt(
+            question=question,
+            context_chunks=search_results,
+            max_context_tokens=1500
+        )
+
+        # 5. Generate answer with streaming
+        try:
+            answer = self.llm.generate(
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                cancel_event=cancel_event,
+                stream_callback=stream_callback
+            )
+
+            # Check if cancelled
+            cancelled = cancel_event and cancel_event.is_set()
+
+            if cancelled:
+                answer = "[Generation cancelled by user]"
+
+        except Exception as e:
+            logger.error(f"LLM generation failed: {e}")
+            answer = f"Error generating answer: {e}"
+            cancelled = False
+
+        # 6. Prepare sources
+        sources = []
+        for chunk, score in search_results[:5]:  # Top 5 sources
+            # Get document info
+            doc = self.db.get_document_by_id(chunk.document_id)
+
+            source = Source(
+                document=doc.filename if doc else "Unknown",
+                page=chunk.page,
+                content=chunk.content[:300] + "..." if len(chunk.content) > 300 else chunk.content,
+                score=float(score)
+            )
+            sources.append(source)
+
+        response = RAGResponse(
+            question=question,
+            answer=answer,
+            sources=sources,
+            cancelled=cancelled
+        )
+
+        # 7. Store in chat history
+        if session_id and not cancelled:
+            self._store_chat_message(session_id, question, answer, sources)
+
+        logger.info(f"Query completed (sources: {len(sources)})")
+
+        return response
+
+    def _store_chat_message(self, session_id: int, question: str,
+                           answer: str, sources: List[Source]):
+        """Store question and answer in chat history"""
+        import json
+
+        # Store user message
+        user_msg = ChatMessage(
+            id=None,
+            session_id=session_id,
+            role='user',
+            content=question,
+            sources_json=None,
+            created_at=None
+        )
+        self.db.add_chat_message(user_msg)
+
+        # Store assistant message with sources
+        sources_json = json.dumps([
+            {
+                'document': s.document,
+                'page': s.page,
+                'score': s.score
+            }
+            for s in sources
+        ])
+
+        assistant_msg = ChatMessage(
+            id=None,
+            session_id=session_id,
+            role='assistant',
+            content=answer,
+            sources_json=sources_json,
+            created_at=None
+        )
+        self.db.add_chat_message(assistant_msg)
+
+    # === Configuration ===
+
+    def update_config(self, **kwargs):
+        """Update RAG configuration"""
+        if 'chunk_size' in kwargs:
+            self.chunk_size = kwargs['chunk_size']
+        if 'chunk_overlap' in kwargs:
+            self.chunk_overlap = kwargs['chunk_overlap']
+        if 'top_k' in kwargs:
+            self.top_k = kwargs['top_k']
+        if 'similarity_threshold' in kwargs:
+            self.similarity_threshold = kwargs['similarity_threshold']
+        if 'temperature' in kwargs:
+            self.temperature = kwargs['temperature']
+        if 'max_tokens' in kwargs:
+            self.max_tokens = kwargs['max_tokens']
+
+        logger.info(f"Configuration updated: {kwargs}")
+
+    def get_config(self) -> Dict[str, Any]:
+        """Get current configuration"""
+        return {
+            'chunk_size': self.chunk_size,
+            'chunk_overlap': self.chunk_overlap,
+            'top_k': self.top_k,
+            'similarity_threshold': self.similarity_threshold,
+            'temperature': self.temperature,
+            'max_tokens': self.max_tokens,
+            'embedding_dim': self.embeddings.get_embedding_dimension() if self.embeddings.is_initialized() else None,
+        }
+
+    # === Stats ===
+
+    def get_stats(self) -> Dict[str, Any]:
+        """Get database statistics"""
+        return self.db.get_stats()

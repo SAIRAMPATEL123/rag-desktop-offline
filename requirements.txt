@@ -1,0 +1,80 @@
+# ============================================================================
+# RAG Desktop - Offline Standalone Application Requirements
+# Total installed size: ~80 MB (excluding models)
+# ============================================================================
+
+# === DESKTOP UI ===
+PyQt6>=6.8.0
+psutil==5.9.6  # Optional: system monitoring
+
+# === EMBEDDED LLM (CPU-only, prebuilt wheels) ===
+# IMPORTANT: Use prebuilt CPU wheels to avoid C++ compiler requirement on Windows
+# Prebuilt wheels available at: https://abetlen.github.io/llama-cpp-python/whl/cpu
+--extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+llama-cpp-python==0.3.36
+
+# === EMBEDDED EMBEDDINGS (ONNX, no PyTorch) ===
+fastembed>=0.5.0
+# Dependencies:
+# - onnxruntime (CPU-only, ~10MB)
+# - huggingface-hub (for model downloads)
+
+# === DATABASE ===
+# SQLite3 is built into Python (no install needed)
+numpy>=2.0,<3  # For cosine similarity and embedding operations
+
+# === DOCUMENT PROCESSING ===
+PyPDF2>=3.0.1  # Lightweight PDF parser (~2 MB, replaces PyPDF2)
+python-docx==1.1.0  # DOCX support
+beautifulsoup4==4.12.2  # HTML parsing
+lxml>=4.9.3  # XML/HTML
+markdown2==2.4.10  # Markdown
+chardet==5.2.0  # Encoding detection
+
+# === UTILITIES ===
+python-dotenv==1.0.0
+loguru==0.7.2
+
+# ============================================================================
+# REMOVED HEAVY DEPENDENCIES (Savings: ~1.25 GB)
+# ============================================================================
+# - torch (~800 MB) → Replaced with ONNX Runtime via fastembed
+# - sentence-transformers (~200 MB) → Replaced with fastembed
+# - langchain* (~50 MB) → No external LLM APIs needed
+# - fastapi (~20 MB) → No server needed
+# - uvicorn (~10 MB) → No server needed
+# - chromadb (~100 MB) → Replaced with SQLite
+# - SQLAlchemy + pymysql (~20 MB) → Using built-in sqlite3
+# - streamlit (~50 MB) → Removed web UI
+# ============================================================================
+
+# ============================================================================
+# INSTALLATION NOTES
+# ============================================================================
+# 1. Windows: Install from requirements.txt
+#    > pip install -r requirements.txt
+#
+# 2. The --extra-index-url flag ensures llama-cpp-python installs from
+#    prebuilt CPU wheels (no C++ compiler needed)
+#
+# 3. Models are NOT installed via pip. Download separately:
+#    - LLM: Place GGUF file in ./models/
+#    - Embeddings: Will download to ./models/fastembed/ on first run
+#
+# 4. Total package size: ~80 MB installed
+# ============================================================================
+
+# ============================================================================
+# MODEL RECOMMENDATIONS
+# ============================================================================
+# LLM Models (choose one):
+# - Qwen2.5-0.5B-Instruct-Q4_K_M.gguf (~380 MB) - Recommended
+# - SmolLM2-360M-Instruct-Q4_K_M.gguf (~250 MB) - Lighter, faster
+# - Phi-3-mini-4k-Q4_K_M.gguf (~2.3 GB) - Higher quality (if RAM allows)
+#
+# Embedding Model (auto-downloaded to ./models/fastembed/):
+# - BAAI/bge-small-en-v1.5 (~30 MB, 384 dimensions)
+# ============================================================================
+
+pydantic>=2.0.0
+pydantic-settings>=2.0.0
