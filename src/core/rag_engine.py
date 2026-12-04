@@ -280,12 +280,13 @@ class RAGEngine:
         Answer a question using RAG pipeline
 
         Pipeline:
-        1. Embed query
-        2. Hybrid search (FTS5 BM25 + cosine similarity via RRF)
-        3. Filter by similarity threshold
-        4. Build prompt with context
-        5. Generate answer with LLM (streaming)
-        6. Store in chat history (if session_id provided)
+        1. Check for simple greeting (skip retrieval if detected)
+        2. Embed query
+        3. Hybrid search (FTS5 BM25 + cosine similarity via RRF)
+        4. Filter by similarity threshold
+        5. Build prompt with context
+        6. Generate answer with LLM (streaming)
+        7. Store in chat history (if session_id provided)
 
         Args:
             question: User question
@@ -308,6 +309,111 @@ class RAGEngine:
 
         logger.info(f"Query: {question[:100]}...")
 
+        # 0. Check for document listing questions (typo-tolerant, explicit phrases only)
+        normalized = question.lower().strip().rstrip('.,!?;:')
+
+        # Match ONLY explicit "list documents" / "show files" type questions
+        # Phrases: "list", "show", "what documents", "which documents", "what files", etc.
+        listing_patterns = {
+            'list documents', 'list files', 'list docs', 'list pdfs',
+            'show documents', 'show files', 'show docs', 'show pdfs',
+            'what documents', 'what files', 'what docs',
+            'which documents', 'which files', 'which docs',
+            'documents uploaded', 'files uploaded',
+        }
+
+        # Check if normalized question starts with or contains any explicit listing pattern
+        is_listing_question = any(pattern in normalized for pattern in listing_patterns)
+        is_listing_question = is_listing_question or normalized.startswith('list') or normalized.startswith('show')
+
+        if is_listing_question:
+            logger.info(f"Detected document listing question")
+
+            # Fetch all indexed documents from database
+            try:
+                all_docs = self.db.get_all_documents()
+                if not all_docs:
+                    answer = "No documents have been uploaded yet. Please upload some documents first."
+                else:
+                    # Build a clean bulleted list
+                    doc_lines = []
+                    for doc in all_docs:
+                        if doc.status == 'indexed':
+                            # Format: "filename (PDF, 3 pages)" or "filename (Type)"
+                            file_type = doc.file_type.upper() if doc.file_type else "File"
+                            if doc.page_count:
+                                doc_info = f"{doc.filename} ({file_type}, {doc.page_count} pages)"
+                            else:
+                                doc_info = f"{doc.filename} ({file_type})"
+                            doc_lines.append(doc_info)
+
+                    if doc_lines:
+                        answer = "You have uploaded the following documents:\n\n" + "\n".join(f"• {line}" for line in doc_lines)
+                    else:
+                        answer = "No documents have been indexed yet."
+
+                response = RAGResponse(
+                    question=question,
+                    answer=answer,
+                    sources=[],  # No sources for document listing
+                    cancelled=False
+                )
+
+                # Store in chat history
+                if session_id:
+                    self._store_chat_message(session_id, question, answer, [])
+
+                return response
+            except Exception as e:
+                logger.error(f"Failed to list documents: {e}")
+                # Fall through to normal RAG pipeline if error
+
+        # 1. Check for simple greetings (no retrieval needed)
+        simple_greetings = {'hi', 'hello', 'hey', 'good morning', 'good evening', 'thanks', 'thank you', 'bye'}
+
+        if normalized in simple_greetings:
+            logger.info(f"Detected greeting: {normalized}")
+
+            # Build greeting prompt without context
+            prompt = self.llm.build_rag_prompt(
+                question=question,
+                context_chunks=[],
+                n_ctx=2048,
+                max_tokens=max_tokens,
+                buffer_tokens=128,
+                doc_names=None
+            )
+
+            # Generate greeting response
+            try:
+                answer = self.llm.generate(
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    cancel_event=cancel_event,
+                    stream_callback=stream_callback
+                )
+                cancelled = cancel_event and cancel_event.is_set()
+                if cancelled:
+                    answer = "[Generation cancelled by user]"
+            except Exception as e:
+                logger.error(f"LLM generation failed: {e}")
+                answer = f"Error generating answer: {e}"
+                cancelled = False
+
+            # Return response with no sources
+            response = RAGResponse(
+                question=question,
+                answer=answer,
+                sources=[],
+                cancelled=cancelled
+            )
+
+            if session_id and not cancelled:
+                self._store_chat_message(session_id, question, answer, [])
+
+            return response
+
         # 1. Embed query
         try:
             query_embedding = self.embeddings.embed_query(question)
@@ -316,13 +422,15 @@ class RAGEngine:
             raise
 
         # 2. Hybrid search (FTS5 BM25 + cosine similarity via RRF)
+        # Use only top 5 chunks to reduce multi-document noise
         try:
-            # Try hybrid search first
+            # Try hybrid search first (request only top 5 to reduce noise)
             search_results = self.db.search_hybrid(
                 query=question,
                 query_embedding=query_embedding,
-                top_k=top_k,
-                bm25_weight=0.5  # Equal weighting for BM25 and cosine
+                top_k=5,  # Reduced from 20 to 5 for precision
+                bm25_weight=0.5,  # Equal weighting for BM25 and cosine
+                cosine_threshold=0.35  # Filter low-relevance chunks
             )
 
             # Fallback to cosine-only if FTS5 fails
@@ -365,11 +473,25 @@ class RAGEngine:
 
             return response
 
-        # 4. Build prompt with context
-        prompt = self.llm.build_rag_prompt(
+        # 4. Build doc_names map and track which chunks to use
+        doc_names = {}
+        chunks_to_use = []
+
+        for chunk, score in search_results:
+            if chunk.document_id not in doc_names:
+                doc = self.db.get_document_by_id(chunk.document_id)
+                doc_names[chunk.document_id] = doc.filename if doc else f"Document #{chunk.document_id}"
+            chunks_to_use.append((chunk, score))
+
+        # 4. Build prompt with context (enforce token budget)
+        # This will filter chunks based on token budget and return used chunks
+        prompt, used_chunks = self.llm.build_rag_prompt_with_tracking(
             question=question,
-            context_chunks=search_results,
-            max_context_tokens=1500
+            context_chunks=chunks_to_use,
+            n_ctx=2048,
+            max_tokens=max_tokens,
+            buffer_tokens=128,
+            doc_names=doc_names
         )
 
         # 5. Generate answer with streaming
@@ -393,14 +515,23 @@ class RAGEngine:
             answer = f"Error generating answer: {e}"
             cancelled = False
 
-        # 6. Prepare sources
+        # 6. Prepare sources from chunks that were actually used in the prompt
+        # This ensures sources align with the LLM's context
+        seen = set()
         sources = []
-        for chunk, score in search_results[:5]:  # Top 5 sources
+        for chunk, score in used_chunks:
             # Get document info
             doc = self.db.get_document_by_id(chunk.document_id)
+            doc_name = doc.filename if doc else "Unknown"
+
+            # Deduplicate by (document_id, page)
+            key = (chunk.document_id, chunk.page)
+            if key in seen:
+                continue
+            seen.add(key)
 
             source = Source(
-                document=doc.filename if doc else "Unknown",
+                document=doc_name,
                 page=chunk.page,
                 content=chunk.content[:300] + "..." if len(chunk.content) > 300 else chunk.content,
                 score=float(score)

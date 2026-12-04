@@ -244,42 +244,78 @@ class EmbeddedLLM:
                 raise
 
     def build_rag_prompt(self, question: str, context_chunks: list,
-                        max_context_tokens: int = 1500) -> str:
+                        n_ctx: int = 2048,
+                        max_tokens: int = 512,
+                        buffer_tokens: int = 128,
+                        doc_names: dict = None) -> str:
         """
-        Build RAG prompt with context from retrieved chunks
+        Build RAG prompt with strict token budget enforcement
 
         Args:
             question: User question
             context_chunks: List of (chunk, score) tuples
-            max_context_tokens: Maximum tokens for context (reserve space for question/answer)
+            n_ctx: Context window size
+            max_tokens: Max tokens for generation
+            buffer_tokens: Safety buffer for prompt formatting
+            doc_names: Optional dict of {document_id: filename} for resolving doc names
 
         Returns:
-            Formatted prompt
+            Formatted prompt (guaranteed to fit in context window)
         """
-        # Build context from chunks
+        if self.llm is None:
+            raise RuntimeError("LLM not initialized")
+
+        # Handle simple greetings without loading chunks
+        simple_greetings = {'hi', 'hello', 'hey', 'good morning', 'good evening', 'thanks', 'thank you', 'bye'}
+        normalized = question.lower().strip().rstrip('.,!?;:')
+        if normalized in simple_greetings:
+            return f"""You are a helpful AI assistant. Keep your response brief and friendly.
+
+QUESTION: {question}
+
+ANSWER:"""
+
+        # Hard budget: prompt_tokens <= (n_ctx - max_tokens - buffer)
+        max_prompt_tokens = n_ctx - max_tokens - buffer_tokens  # ~1400 for 2048 ctx
+
+        # Build context from chunks, respecting token budget
         context_parts = []
-        token_count = 0
+        used_tokens = 0
+
+        # Count tokens in fixed parts
+        preamble = "Answer strictly from the provided context. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say \"I don't have enough information to answer this question.\"\n\nCONTEXT:\n"
+        question_part = f"\n\nQUESTION: {question}\n\nANSWER:"
+
+        fixed_tokens = len(self.llm.tokenize(preamble.encode())) + len(self.llm.tokenize(question_part.encode()))
+        budget_for_context = max_prompt_tokens - fixed_tokens - 50  # 50 token safety margin
+
+        if budget_for_context < 100:
+            # Not enough budget even with no chunks
+            return f"""You are a helpful AI assistant. Answer this question: {question}
+
+ANSWER:"""
 
         for chunk, score in context_chunks:
-            # Approximate token count (1 token ≈ 4 chars)
-            chunk_tokens = len(chunk.content) // 4
+            # Safely resolve document name
+            if doc_names and chunk.document_id in doc_names:
+                doc_name = doc_names[chunk.document_id]
+            else:
+                doc_name = f"Document #{chunk.document_id}"
 
-            if token_count + chunk_tokens > max_context_tokens:
+            # Use actual tokenizer from llama-cpp-python
+            chunk_text = f"[Document: {doc_name}, Page: {chunk.page}]\n{chunk.content}\n\n"
+            chunk_tokens = len(self.llm.tokenize(chunk_text.encode()))
+
+            if used_tokens + chunk_tokens > budget_for_context:
                 break
 
-            # Format: [Document: filename, Page: N] Content
-            source_info = f"[Document: {Path(chunk.content).name}"
-            if chunk.page:
-                source_info += f", Page: {chunk.page}"
-            source_info += "]"
+            context_parts.append(chunk_text)
+            used_tokens += chunk_tokens
 
-            context_parts.append(f"{source_info}\n{chunk.content}\n")
-            token_count += chunk_tokens
+        context = "".join(context_parts)
 
-        context = "\n".join(context_parts)
-
-        # Build prompt
-        prompt = f"""You are a helpful AI assistant. Answer the question based strictly on the provided context. If the context doesn't contain enough information, say "I don't have enough information to answer this question."
+        # Build final prompt with stricter instructions
+        prompt = f"""Answer strictly from the provided context. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
 
 CONTEXT:
 {context}
@@ -289,6 +325,93 @@ QUESTION: {question}
 ANSWER:"""
 
         return prompt
+
+    def build_rag_prompt_with_tracking(self, question: str, context_chunks: list,
+                        n_ctx: int = 2048,
+                        max_tokens: int = 512,
+                        buffer_tokens: int = 128,
+                        doc_names: dict = None):
+        """
+        Build RAG prompt and track which chunks were actually used
+
+        Args:
+            question: User question
+            context_chunks: List of (chunk, score) tuples
+            n_ctx: Context window size
+            max_tokens: Max tokens for generation
+            buffer_tokens: Safety buffer for prompt formatting
+            doc_names: Optional dict of {document_id: filename} for resolving doc names
+
+        Returns:
+            Tuple of (prompt, used_chunks) where used_chunks is list of actually-used (chunk, score) tuples
+        """
+        if self.llm is None:
+            raise RuntimeError("LLM not initialized")
+
+        # Handle simple greetings without loading chunks
+        simple_greetings = {'hi', 'hello', 'hey', 'good morning', 'good evening', 'thanks', 'thank you', 'bye'}
+        normalized = question.lower().strip().rstrip('.,!?;:')
+        if normalized in simple_greetings:
+            prompt = f"""You are a helpful AI assistant. Keep your response brief and friendly.
+
+QUESTION: {question}
+
+ANSWER:"""
+            return prompt, []
+
+        # Hard budget: prompt_tokens <= (n_ctx - max_tokens - buffer)
+        max_prompt_tokens = n_ctx - max_tokens - buffer_tokens  # ~1400 for 2048 ctx
+
+        # Build context from chunks, respecting token budget
+        context_parts = []
+        used_chunks = []
+        used_tokens = 0
+
+        # Count tokens in fixed parts
+        preamble = "Answer strictly from the provided context. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say \"I don't have enough information to answer this question.\"\n\nCONTEXT:\n"
+        question_part = f"\n\nQUESTION: {question}\n\nANSWER:"
+
+        fixed_tokens = len(self.llm.tokenize(preamble.encode())) + len(self.llm.tokenize(question_part.encode()))
+        budget_for_context = max_prompt_tokens - fixed_tokens - 50  # 50 token safety margin
+
+        if budget_for_context < 100:
+            # Not enough budget even with no chunks
+            prompt = f"""You are a helpful AI assistant. Answer this question: {question}
+
+ANSWER:"""
+            return prompt, []
+
+        for chunk, score in context_chunks:
+            # Safely resolve document name
+            if doc_names and chunk.document_id in doc_names:
+                doc_name = doc_names[chunk.document_id]
+            else:
+                doc_name = f"Document #{chunk.document_id}"
+
+            # Use actual tokenizer from llama-cpp-python
+            chunk_text = f"[Document: {doc_name}, Page: {chunk.page}]\n{chunk.content}\n\n"
+            chunk_tokens = len(self.llm.tokenize(chunk_text.encode()))
+
+            if used_tokens + chunk_tokens > budget_for_context:
+                break
+
+            context_parts.append(chunk_text)
+            used_chunks.append((chunk, score))
+            used_tokens += chunk_tokens
+
+        context = "".join(context_parts)
+
+        # Build final prompt with stricter instructions
+        prompt = f"""Answer strictly from the provided context. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
+
+CONTEXT:
+{context}
+
+QUESTION: {question}
+
+ANSWER:"""
+
+        return prompt, used_chunks
 
     def is_initialized(self) -> bool:
         """Check if LLM is loaded"""

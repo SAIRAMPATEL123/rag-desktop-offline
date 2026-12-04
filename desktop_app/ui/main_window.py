@@ -46,7 +46,7 @@ class MainWindow(QMainWindow):
         logger.info("Main window initialized")
 
     def _setup_ui(self):
-        """Setup main UI layout"""
+        """Setup main UI layout with collapsible sidebar"""
         # Central widget
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
@@ -55,13 +55,13 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # === Left Sidebar ===
+        # === Left Sidebar (Collapsible) ===
         self.sidebar = SidebarWidget(self.rag_engine)
-        self.sidebar.setFixedWidth(250)
+        self.sidebar.setFixedWidth(280)
         self.sidebar.setStyleSheet("""
             QWidget {
-                background-color: #f8f8f8;
-                border-right: 1px solid #d0d0d0;
+                background-color: #F9FAFB;
+                border-right: 1px solid #E5E7EB;
             }
         """)
 
@@ -73,8 +73,9 @@ class MainWindow(QMainWindow):
 
         main_layout.addWidget(self.sidebar)
 
-        # === Main Content (Stacked) ===
+        # === Main Content (Stacked with centered layout) ===
         self.content_stack = QStackedWidget()
+        self.content_stack.setStyleSheet("QStackedWidget { background-color: #FFFFFF; }")
 
         # Create widgets
         self.chat_widget = ChatWidget(self.rag_engine)
@@ -83,6 +84,7 @@ class MainWindow(QMainWindow):
 
         # Connect chat widget signals
         self.chat_widget.session_title_updated.connect(self._on_session_title_updated)
+        self.chat_widget.sidebar_toggle_requested.connect(self._toggle_sidebar)
 
         # Add to stack
         self.content_stack.addWidget(self.chat_widget)  # Index 0
@@ -133,16 +135,37 @@ class MainWindow(QMainWindow):
         help_menu.addAction(about_action)
 
     def _create_new_chat(self):
-        """Create a new chat session"""
-        session_id = self.chat_widget.new_chat()
-        if session_id:
-            self.current_session_id = session_id
-            self.sidebar.refresh_sessions()
-            self.sidebar.select_session(session_id)
+        """Create or reuse an empty chat session"""
+        try:
+            # Check if there's an empty "New Chat" session to reuse
+            sessions = self.rag_engine.db.get_all_chat_sessions()
+            empty_session = None
 
-            # Switch to chat view
-            self.content_stack.setCurrentWidget(self.chat_widget)
-            self.sidebar._on_view_change("chats")
+            for session in sessions:
+                messages = self.rag_engine.db.get_chat_messages(session.id)
+                if not messages and session.title == "New Chat":
+                    empty_session = session
+                    break
+
+            if empty_session:
+                session_id = empty_session.id
+                logger.info(f"Reusing empty session {session_id}")
+            else:
+                # Create new session if no empty one exists
+                session_id = self.chat_widget.new_chat()
+
+            if session_id:
+                self.current_session_id = session_id
+                self.chat_widget.set_session(session_id, "New Chat")
+                self.sidebar.refresh_sessions()
+                self.sidebar.select_session(session_id)
+
+                # Switch to chat view
+                self.content_stack.setCurrentWidget(self.chat_widget)
+                self.sidebar._on_view_change("chats")
+
+        except Exception as e:
+            logger.error(f"Failed to create/reuse chat: {e}")
 
     def _load_chat_session(self, session_id: int):
         """Load a chat session"""
@@ -189,6 +212,11 @@ class MainWindow(QMainWindow):
             self.content_stack.setCurrentWidget(self.settings_widget)
 
         logger.info(f"View changed to: {view_name}")
+
+    def _toggle_sidebar(self):
+        """Toggle sidebar visibility"""
+        self.sidebar.setVisible(not self.sidebar.isVisible())
+        logger.info(f"Sidebar toggled: {'visible' if self.sidebar.isVisible() else 'hidden'}")
 
     def _show_about(self):
         """Show about dialog"""

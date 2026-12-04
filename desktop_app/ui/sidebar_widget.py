@@ -4,7 +4,7 @@ WhatsApp/Slack-style session list
 """
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QPushButton, QListWidget,
-    QListWidgetItem, QLabel, QMenu
+    QListWidgetItem, QLabel, QMenu, QInputDialog, QMessageBox
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QAction
@@ -39,26 +39,26 @@ class SidebarWidget(QWidget):
     def _setup_ui(self):
         """Setup UI components"""
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(5, 5, 5, 5)
-        layout.setSpacing(5)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
 
-        # === New Chat Button ===
+        # === New Chat Button (Clean, Understated) ===
         self.new_chat_btn = QPushButton("+ New Chat")
-        self.new_chat_btn.setMinimumHeight(40)
+        self.new_chat_btn.setMinimumHeight(36)
         self.new_chat_btn.setStyleSheet("""
             QPushButton {
-                background-color: #0084ff;
-                color: white;
-                font-weight: bold;
-                font-size: 14px;
-                border: none;
-                border-radius: 5px;
+                background-color: #FFFFFF;
+                color: #111827;
+                font-weight: 500;
+                font-size: 13px;
+                border: 1px solid #E5E7EB;
+                border-radius: 6px;
             }
             QPushButton:hover {
-                background-color: #006dd1;
+                background-color: #F3F4F6;
             }
             QPushButton:pressed {
-                background-color: #0056a3;
+                background-color: #E5E7EB;
             }
         """)
         self.new_chat_btn.clicked.connect(self._on_new_chat)
@@ -110,12 +110,12 @@ class SidebarWidget(QWidget):
         # === Separator ===
         separator = QLabel()
         separator.setFixedHeight(1)
-        separator.setStyleSheet("background-color: #d0d0d0;")
+        separator.setStyleSheet("background-color: #E5E7EB;")
         layout.addWidget(separator)
 
-        # === Chat Sessions List ===
+        # === Chat Sessions List (Compact, Spacious) ===
         self.sessions_label = QLabel("Recent Chats")
-        self.sessions_label.setStyleSheet("font-weight: bold; padding: 5px;")
+        self.sessions_label.setStyleSheet("font-weight: 500; color: #6B7280; font-size: 12px; padding: 4px 0px;")
         layout.addWidget(self.sessions_label)
 
         self.sessions_list = QListWidget()
@@ -125,15 +125,34 @@ class SidebarWidget(QWidget):
                 background-color: transparent;
             }
             QListWidget::item {
-                padding: 10px;
-                border-radius: 5px;
+                padding: 8px;
+                height: 36px;
+                border-radius: 8px;
+                margin: 2px 0px;
             }
             QListWidget::item:hover {
-                background-color: #f0f0f0;
+                background-color: #F3F4F6;
             }
             QListWidget::item:selected {
-                background-color: #e0e0e0;
-                color: black;
+                background-color: #E5E7EB;
+                color: #111827;
+                font-weight: 500;
+            }
+            QScrollBar:vertical {
+                width: 6px;
+                background: transparent;
+            }
+            QScrollBar::handle:vertical {
+                background: #D1D5DB;
+                border-radius: 3px;
+                min-height: 20px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #9CA3AF;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                border: none;
+                background: none;
             }
         """)
         self.sessions_list.itemClicked.connect(self._on_session_clicked)
@@ -183,16 +202,52 @@ class SidebarWidget(QWidget):
         session_id = item.data(Qt.ItemDataRole.UserRole)
 
         menu = QMenu(self)
+
+        # Rename action
+        rename_action = QAction("✏️ Rename Chat", self)
+        rename_action.triggered.connect(lambda: self._rename_session(session_id))
+        menu.addAction(rename_action)
+
+        menu.addSeparator()
+
+        # Delete action
         delete_action = QAction("🗑️ Delete Chat", self)
         delete_action.triggered.connect(lambda: self._delete_session(session_id))
         menu.addAction(delete_action)
 
         menu.exec(self.sessions_list.mapToGlobal(pos))
 
+    def _rename_session(self, session_id: int):
+        """Rename a chat session"""
+        try:
+            sessions = self.rag_engine.db.get_all_chat_sessions()
+            session = next((s for s in sessions if s.id == session_id), None)
+
+            if not session:
+                logger.error(f"Session not found: {session_id}")
+                return
+
+            current_title = session.title
+
+            new_title, ok = QInputDialog.getText(
+                self,
+                "Rename Chat",
+                "Enter new chat title:",
+                text=current_title
+            )
+
+            if ok and new_title and new_title.strip():
+                new_title = new_title.strip()
+                self.rag_engine.db.update_chat_session_title(session_id, new_title)
+                logger.info(f"Renamed session {session_id}: {current_title} → {new_title}")
+                self.refresh_sessions()
+
+        except Exception as e:
+            logger.error(f"Failed to rename session: {e}")
+            QMessageBox.critical(self, "Error", f"Failed to rename chat:\n{e}")
+
     def _delete_session(self, session_id: int):
         """Delete a chat session"""
-        from PyQt6.QtWidgets import QMessageBox
-
         reply = QMessageBox.question(
             self,
             "Delete Chat",

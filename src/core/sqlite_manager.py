@@ -345,15 +345,18 @@ class SQLiteManager:
     # === Hybrid Search (FTS5 BM25 + Cosine Similarity with RRF) ===
 
     def search_hybrid(self, query: str, query_embedding: np.ndarray,
-                     top_k: int = 20, bm25_weight: float = 0.5) -> List[Tuple[Chunk, float]]:
+                     top_k: int = 20, bm25_weight: float = 0.5,
+                     cosine_threshold: float = 0.35) -> List[Tuple[Chunk, float]]:
         """
         Hybrid search combining FTS5 BM25 and cosine similarity using RRF
+        Filters out low-relevance chunks to prevent multi-document noise
 
         Args:
             query: Text query
             query_embedding: Query embedding vector
             top_k: Number of results to return
             bm25_weight: Weight for BM25 in RRF (0-1, default 0.5 for equal weighting)
+            cosine_threshold: Minimum cosine similarity threshold (0.35 default)
 
         Returns:
             List of (Chunk, score) tuples sorted by combined score
@@ -390,7 +393,7 @@ class SQLiteManager:
             else:
                 logger.warning("No valid tokens for FTS5, skipping BM25")
 
-            # 2. Cosine similarity search (all chunks)
+            # 2. Cosine similarity search (all chunks, with threshold filtering)
             cursor.execute("SELECT * FROM chunks")
 
             cosine_results = {}
@@ -403,7 +406,10 @@ class SQLiteManager:
 
                 # Compute cosine similarity
                 similarity = self._cosine_similarity(query_embedding, chunk.embedding)
-                similarities.append((chunk.id, similarity))
+
+                # Filter: only include if above threshold OR has strong BM25 match
+                if similarity >= cosine_threshold or chunk.id in bm25_results:
+                    similarities.append((chunk.id, similarity))
 
             # Sort by similarity and assign ranks
             similarities.sort(key=lambda x: x[1], reverse=True)
@@ -430,7 +436,7 @@ class SQLiteManager:
                 chunk = bm25_results.get(chunk_id, cosine_results.get(chunk_id))[0]
                 combined_results.append((chunk, score))
 
-            logger.info(f"Hybrid search returned {len(combined_results)} results")
+            logger.info(f"Hybrid search returned {len(combined_results)} results (filtered by cosine threshold {cosine_threshold})")
             return combined_results
 
     def search_cosine_only(self, query_embedding: np.ndarray,

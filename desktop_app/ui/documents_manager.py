@@ -46,22 +46,61 @@ class DocumentsManager(QWidget):
         header_layout = QHBoxLayout()
 
         title = QLabel("<h1>Documents</h1>")
+        title.setStyleSheet("color: #1F2937;")
         header_layout.addWidget(title)
 
         header_layout.addStretch()
 
         self.upload_btn = QPushButton("📁 Upload Documents")
         self.upload_btn.setMinimumHeight(35)
+        self.upload_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #4F46E5;
+                color: white;
+                font-weight: bold;
+                border: none;
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background-color: #4338CA;
+            }
+        """)
         self.upload_btn.clicked.connect(self._on_upload)
         header_layout.addWidget(self.upload_btn)
 
         self.refresh_btn = QPushButton("🔄 Refresh")
         self.refresh_btn.setMinimumHeight(35)
+        self.refresh_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #E5E7EB;
+                color: #1F2937;
+                border: none;
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background-color: #D1D5DB;
+            }
+        """)
         self.refresh_btn.clicked.connect(self.refresh)
         header_layout.addWidget(self.refresh_btn)
 
         self.delete_btn = QPushButton("🗑️ Delete Selected")
         self.delete_btn.setMinimumHeight(35)
+        self.delete_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #EF4444;
+                color: white;
+                border: none;
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background-color: #DC2626;
+            }
+            QPushButton:disabled {
+                background-color: #D1D5DB;
+                color: #9CA3AF;
+            }
+        """)
         self.delete_btn.clicked.connect(self._on_delete_selected)
         self.delete_btn.setEnabled(False)
         header_layout.addWidget(self.delete_btn)
@@ -324,15 +363,35 @@ class DocumentsManager(QWidget):
 
             # Filter for supported files
             supported_exts = ['.pdf', '.docx', '.txt', '.md', '.json', '.html']
-            valid_files = [f for f in files if Path(f).suffix.lower() in supported_exts]
+            valid_files = []
+            unsupported_files = []
 
-            if not valid_files:
+            for f in files:
+                ext = Path(f).suffix.lower()
+                if ext in supported_exts:
+                    valid_files.append(f)
+                else:
+                    unsupported_files.append(Path(f).name)
+
+            # Show warning if there are unsupported files
+            if unsupported_files and not valid_files:
                 QMessageBox.warning(
                     self,
-                    "Invalid Files",
-                    "No supported files found.\nSupported: PDF, DOCX, TXT, MD, JSON, HTML"
+                    "Unsupported Files",
+                    f"No supported files found.\n\n"
+                    f"Unsupported: {', '.join(unsupported_files)}\n\n"
+                    f"Supported formats: PDF, DOCX, TXT, MD, JSON, HTML"
                 )
+                event.accept()
                 return
+
+            if unsupported_files and valid_files:
+                QMessageBox.information(
+                    self,
+                    "Partial Upload",
+                    f"Uploading {len(valid_files)} supported file(s).\n\n"
+                    f"Skipped {len(unsupported_files)} unsupported file(s): {', '.join(unsupported_files)}"
+                )
 
             logger.info(f"Drag-drop upload: {len(valid_files)} files")
             self._upload_files(valid_files)
