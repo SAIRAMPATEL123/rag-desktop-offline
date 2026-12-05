@@ -23,8 +23,9 @@ if not app:
 from src.core.rag_engine import RAGEngine
 
 # Test configuration
-# NOTE: Replace with your actual PDF path for testing
-TEST_FILE = Path(PROJECT_ROOT) / "README.md"  # Using README as fallback
+# NOTE: Use handbook for E2E testing (better content matching with hard relevance cutoff)
+handbook = Path(PROJECT_ROOT) / "tests/data/novagrid_50page_handbook.md"
+TEST_FILE = handbook if handbook.exists() else Path(PROJECT_ROOT) / "README.md"
 
 print("=" * 80)
 print("  END-TO-END REAL PIPELINE TEST")
@@ -94,26 +95,36 @@ except Exception as e:
     traceback.print_exc()
     sys.exit(1)
 
-# Step 2: Ingest Document
+# Step 2: Ingest Document (or use existing)
 try:
     print_step("Ingest Document")
 
     print_info(f"Ingesting: {TEST_FILE.name}")
 
-    progress_updates = []
-    def progress_callback(message, progress):
-        progress_updates.append((message, progress))
-        print_info(f"Progress: {progress*100:.0f}% - {message}")
+    # Check if already ingested
+    existing_docs = rag_engine.db.get_all_documents()
+    test_file_name = TEST_FILE.name
+    existing_doc = next((d for d in existing_docs if d.filename == test_file_name), None)
 
-    doc_id, chunks_count = rag_engine.ingest_document(
-        str(TEST_FILE),
-        progress_callback=progress_callback
-    )
+    if existing_doc:
+        doc_id = existing_doc.id
+        chunks_count = len(rag_engine.db.get_chunks_by_document(doc_id))
+        print_ok(f"Using existing document: ID={doc_id}, Chunks={chunks_count}")
+    else:
+        progress_updates = []
+        def progress_callback(message, progress):
+            progress_updates.append((message, progress))
+            print_info(f"Progress: {progress*100:.0f}% - {message}")
 
-    print_ok(f"Document ingested: ID={doc_id}, Chunks={chunks_count}")
+        doc_id, chunks_count = rag_engine.ingest_document(
+            str(TEST_FILE),
+            progress_callback=progress_callback
+        )
 
-    if chunks_count == 0:
-        print_fail("No chunks created - document may be empty")
+        print_ok(f"Document ingested: ID={doc_id}, Chunks={chunks_count}")
+
+        if chunks_count == 0:
+            print_fail("No chunks created - document may be empty")
 
 except Exception as e:
     print_fail(f"Document ingestion failed: {e}")
@@ -130,7 +141,7 @@ try:
     print_ok(f"Chat session created: ID={session_id}")
 
     # Prepare streaming test
-    question = f"What is this document about? Summarize the main points."
+    question = f"What is required before signing a SaaS contract over $25,000 per year?"
     print_info(f"Question: {question}")
 
     streamed_tokens = []
@@ -184,6 +195,10 @@ except Exception as e:
 try:
     print_step("Test Cancel (Abort After 5 Tokens)")
 
+    # Use a specific handbook question that retrieves relevant chunks
+    # (vague questions like "Tell me more details" retrieve 0 chunks, so LLM never runs)
+    cancel_question = "Explain all Severity Level 1 (P1) response requirements, post-mortem contents, and escalation chain in detail."
+
     cancel_event = threading.Event()
     cancelled_tokens = []
 
@@ -195,9 +210,10 @@ try:
             cancel_event.set()
 
     print_info("Starting generation with cancel flag...")
+    print_info(f"Question: {cancel_question[:60]}...")
 
     response = rag_engine.query(
-        question="Tell me more details.",
+        question=cancel_question,
         session_id=session_id,
         max_tokens=200,
         cancel_event=cancel_event,

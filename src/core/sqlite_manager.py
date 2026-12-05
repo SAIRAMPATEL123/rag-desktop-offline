@@ -253,6 +253,30 @@ class SQLiteManager:
             row = cursor.fetchone()
             return self._row_to_document(row) if row else None
 
+    def get_adjacent_chunk(self, document_id: int, chunk_index: int, offset: int = 1) -> Optional[Chunk]:
+        """
+        Get an adjacent chunk by document_id and chunk_index.
+
+        Args:
+            document_id: Document ID
+            chunk_index: Current chunk index
+            offset: +1 for next, -1 for previous (default +1)
+
+        Returns:
+            Adjacent Chunk or None if not found
+        """
+        target_index = chunk_index + offset
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT id, document_id, page, chunk_index, content, token_count, embedding
+                FROM chunks
+                WHERE document_id = ? AND chunk_index = ?
+                LIMIT 1
+            """, (document_id, target_index))
+            row = cursor.fetchone()
+            return self._row_to_chunk(row) if row else None
+
     def delete_document(self, doc_id: int) -> int:
         """Delete document and all its chunks, return chunks deleted count"""
         with self._get_connection() as conn:

@@ -107,11 +107,17 @@ class TokenAwareChunker:
 
                 chunk_text = " ".join(chunk_tokens)
 
+                # Prepend metadata header for context in embeddings
+                # This helps the cross-encoder understand document/topic identity
+                page = doc.metadata.get('page', '?') if doc.metadata else '?'
+                metadata_header = f"[Document: {doc.source} | Page: {page}]\n"
+                chunk_text_with_header = metadata_header + chunk_text
+
                 # Deterministic chunk ID: doc_hash + chunk_index
                 chunk_id = f"{doc_hash}_{chunk_index:04d}"
 
                 chunk = Chunk(
-                    text=chunk_text,
+                    text=chunk_text_with_header,  # Store with header for embedding
                     chunk_id=chunk_id,
                     source=doc.source,
                     chunk_index=chunk_index,
@@ -130,12 +136,51 @@ class TokenAwareChunker:
         return chunks
 
 
+def _is_heading(text: str) -> bool:
+    """Check if text is a Markdown heading."""
+    return text.lstrip().startswith(('#', '##', '###', '####', '#####', '######'))
+
+
+def _snap_to_sentence_boundary(tokens: List[str], backwards: bool = False) -> List[str]:
+    """
+    Snap token list to nearest sentence boundary (. ! ? or newline).
+
+    Args:
+        tokens: List of tokens
+        backwards: If True, snap from end backwards; else snap from start forwards
+
+    Returns:
+        Snapped token list
+    """
+    if not tokens:
+        return tokens
+
+    sentence_endings = {'.', '!', '?', '\n'}
+
+    if backwards:
+        # Find last sentence boundary scanning backwards
+        for i in range(len(tokens) - 1, -1, -1):
+            if tokens[i] in sentence_endings or tokens[i] == '\n':
+                return tokens[:i+1]
+        return tokens  # No boundary found
+    else:
+        # Find first sentence boundary scanning forwards
+        for i in range(len(tokens)):
+            if tokens[i] in sentence_endings or tokens[i] == '\n':
+                return tokens[:i+1]
+        return tokens  # No boundary found
+
+
 class SemanticChunker(TokenAwareChunker):
-    """Semantic-aware chunking (now token-based with overlap)"""
+    """Structure-aware semantic chunking with section tracking and clean boundaries"""
 
     def chunk(self, documents) -> List[Chunk]:
         """
-        Split documents into semantically meaningful chunks by paragraphs/sentences
+        Split documents into semantically meaningful chunks by paragraphs/sentences.
+        - Never orphans headings (keeps heading with following content)
+        - Tracks section context for metadata
+        - Snaps overlap to sentence boundaries
+        - Prepends contextual metadata to each chunk
 
         Args:
             documents: Either a single Document object, List[Document], or string text
@@ -147,35 +192,44 @@ class SemanticChunker(TokenAwareChunker):
 
         # Handle different input types
         if isinstance(documents, str):
-            # Single string text - create a temporary Document
             doc = Document(content=documents, source="text", doc_type="text", metadata={})
             documents = [doc]
         elif isinstance(documents, Document):
-            # Single Document object
             documents = [documents]
         elif not isinstance(documents, list):
             raise ValueError(f"Unsupported input type: {type(documents)}")
 
         for doc in documents:
-            # Split by paragraphs first
             paragraphs = doc.content.split("\n\n")
-
-            # Deterministic chunk ID
             doc_hash = hashlib.sha256(f"{doc.source}:v1".encode()).hexdigest()[:8]
+
             chunk_index = 0
             current_chunk_tokens = []
-            current_page = None  # Track current page
+            current_chunk_text_parts = []  # Track original text for heading detection
+            current_page = None
+            current_section = "Overview"  # Default section
 
-            for paragraph in paragraphs:
+            para_idx = 0
+            while para_idx < len(paragraphs):
+                paragraph = paragraphs[para_idx]
+
                 # Extract page marker if present
                 page_num = _extract_page_from_text(paragraph)
                 if page_num:
                     current_page = page_num
 
+                # Update section if this paragraph is a heading
+                if _is_heading(paragraph):
+                    current_section = paragraph.lstrip('#').strip()[:50]  # Cap section name
+
                 para_tokens = _tokenize(paragraph)
 
                 # Check if adding this paragraph would exceed chunk_size
                 if (len(current_chunk_tokens) + len(para_tokens)) > self.chunk_size and current_chunk_tokens:
+                    # Check if next paragraph is a heading (would be orphaned)
+                    next_is_heading = (para_idx + 1 < len(paragraphs) and
+                                      _is_heading(paragraphs[para_idx + 1]))
+
                     # Save current chunk
                     chunk_text = " ".join(current_chunk_tokens)
                     chunk_id = f"{doc_hash}_{chunk_index:04d}"
@@ -185,13 +239,22 @@ class SemanticChunker(TokenAwareChunker):
                         "doc_type": doc.doc_type,
                         "token_count": len(current_chunk_tokens),
                         "doc_hash": doc_hash,
-                        "version": 1,
+                        "version": 2,  # Incremented version for new structure
+                        "section": current_section,
                     }
                     if current_page:
                         metadata["page"] = current_page
 
+                    # Prepend contextual metadata
+                    if current_page:
+                        metadata_header = f"[Document: {doc.source} | Section: {current_section} | Page: {current_page}]\n"
+                    else:
+                        metadata_header = f"[Document: {doc.source} | Section: {current_section}]\n"
+
+                    chunk_text_with_header = metadata_header + chunk_text
+
                     chunk = Chunk(
-                        text=chunk_text,
+                        text=chunk_text_with_header,
                         chunk_id=chunk_id,
                         source=doc.source,
                         chunk_index=chunk_index,
@@ -200,14 +263,54 @@ class SemanticChunker(TokenAwareChunker):
                     chunks.append(chunk)
                     chunk_index += 1
 
-                    # Start new chunk with overlap tokens from previous
+                    # Apply sentence-boundary snapping to overlap
                     if self.overlap > 0 and current_chunk_tokens:
-                        current_chunk_tokens = current_chunk_tokens[-self.overlap:]
+                        overlap_tokens = current_chunk_tokens[-self.overlap:]
+                        # Snap to sentence boundary (snap backwards from end)
+                        snapped = _snap_to_sentence_boundary(overlap_tokens, backwards=True)
+                        current_chunk_tokens = snapped if snapped else overlap_tokens
                     else:
                         current_chunk_tokens = []
 
+                    current_chunk_text_parts = []
+
                 # Add paragraph tokens
                 current_chunk_tokens.extend(para_tokens)
+                current_chunk_text_parts.append(paragraph)
+                para_idx += 1
+
+            # Add remaining chunk
+            if current_chunk_tokens:
+                chunk_text = " ".join(current_chunk_tokens)
+                chunk_id = f"{doc_hash}_{chunk_index:04d}"
+
+                metadata = {
+                    **doc.metadata,
+                    "doc_type": doc.doc_type,
+                    "token_count": len(current_chunk_tokens),
+                    "doc_hash": doc_hash,
+                    "version": 2,
+                    "section": current_section,
+                }
+                if current_page:
+                    metadata["page"] = current_page
+
+                # Prepend contextual metadata
+                if current_page:
+                    metadata_header = f"[Document: {doc.source} | Section: {current_section} | Page: {current_page}]\n"
+                else:
+                    metadata_header = f"[Document: {doc.source} | Section: {current_section}]\n"
+
+                chunk_text_with_header = metadata_header + chunk_text
+
+                chunk = Chunk(
+                    text=chunk_text_with_header,
+                    chunk_id=chunk_id,
+                    source=doc.source,
+                    chunk_index=chunk_index,
+                    metadata=metadata
+                )
+                chunks.append(chunk)
 
             # Add remaining chunk
             if current_chunk_tokens:

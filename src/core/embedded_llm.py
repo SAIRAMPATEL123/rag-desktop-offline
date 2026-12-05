@@ -283,7 +283,10 @@ ANSWER:"""
         used_tokens = 0
 
         # Count tokens in fixed parts
-        preamble = "Answer strictly from the provided context. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say \"I don't have enough information to answer this question.\"\n\nCONTEXT:\n"
+        preamble = """Answer strictly from the provided context. IMPORTANT: Never answer with just a section title or heading—always include the specific requirements, numbers, and rules from the paragraphs below it. When answering questions about multiple items, limits, or rules: list each item and its exact value separately. Never merge different values or omit stated numbers. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
+
+CONTEXT:
+"""
         question_part = f"\n\nQUESTION: {question}\n\nANSWER:"
 
         fixed_tokens = len(self.llm.tokenize(preamble.encode())) + len(self.llm.tokenize(question_part.encode()))
@@ -315,7 +318,7 @@ ANSWER:"""
         context = "".join(context_parts)
 
         # Build final prompt with stricter instructions
-        prompt = f"""Answer strictly from the provided context. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
+        prompt = f"""Answer strictly from the provided context. IMPORTANT: Never answer with just a section title or heading—always include the specific requirements, numbers, and rules from the paragraphs below it. When answering questions about multiple items, limits, or rules: list each item and its exact value separately. Never merge different values or omit stated numbers. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
 
 CONTEXT:
 {context}
@@ -368,7 +371,10 @@ ANSWER:"""
         used_tokens = 0
 
         # Count tokens in fixed parts
-        preamble = "Answer strictly from the provided context. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say \"I don't have enough information to answer this question.\"\n\nCONTEXT:\n"
+        preamble = """Answer strictly from the provided context. IMPORTANT: Never answer with just a section title or heading—always include the specific requirements, numbers, and rules from the paragraphs below it. When answering questions about multiple items, limits, or rules: list each item and its exact value separately. Never merge different values or omit stated numbers. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
+
+CONTEXT:
+"""
         question_part = f"\n\nQUESTION: {question}\n\nANSWER:"
 
         fixed_tokens = len(self.llm.tokenize(preamble.encode())) + len(self.llm.tokenize(question_part.encode()))
@@ -402,7 +408,7 @@ ANSWER:"""
         context = "".join(context_parts)
 
         # Build final prompt with stricter instructions
-        prompt = f"""Answer strictly from the provided context. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
+        prompt = f"""Answer strictly from the provided context. IMPORTANT: Never answer with just a section title or heading—always include the specific requirements, numbers, and rules from the paragraphs below it. When answering questions about multiple items, limits, or rules: list each item and its exact value separately. Never merge different values or omit stated numbers. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
 
 CONTEXT:
 {context}

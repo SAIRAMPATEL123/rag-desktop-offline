@@ -1053,9 +1053,13 @@ class ChatWidget(QWidget):
                             lines.append("\n*Sources:*\n")
                             for idx, source in enumerate(sources_data, 1):
                                 doc_name = source.get('document', 'Unknown')
-                                page = source.get('page', '?')
+                                page = source.get('page')
                                 score = source.get('score', 0.0)
-                                lines.append(f"- {doc_name} (Page {page}, Score: {score:.2f})\n")
+                                # Format: filename only if page is None, else filename (page)
+                                if page is None or page == '?':
+                                    lines.append(f"- {doc_name} (Score: {score:.2f})\n")
+                                else:
+                                    lines.append(f"- {doc_name} (Page {page}, Score: {score:.2f})\n")
                     except (json.JSONDecodeError, KeyError):
                         pass
             else:
@@ -1071,9 +1075,13 @@ class ChatWidget(QWidget):
                             lines.append("\nSources:\n")
                             for idx, source in enumerate(sources_data, 1):
                                 doc_name = source.get('document', 'Unknown')
-                                page = source.get('page', '?')
+                                page = source.get('page')
                                 score = source.get('score', 0.0)
-                                lines.append(f"- {doc_name} (Page {page}, Score: {score:.2f})\n")
+                                # Format: filename only if page is None, else filename (page)
+                                if page is None or page == '?':
+                                    lines.append(f"- {doc_name} (Score: {score:.2f})\n")
+                                else:
+                                    lines.append(f"- {doc_name} (Page {page}, Score: {score:.2f})\n")
                     except (json.JSONDecodeError, KeyError):
                         pass
 

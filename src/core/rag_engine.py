@@ -13,6 +13,7 @@ from loguru import logger
 from src.core.sqlite_manager import SQLiteManager, Document, Chunk, ChatMessage
 from src.core.embedded_llm import EmbeddedLLM
 from src.core.embedded_embeddings import EmbeddedEmbeddings
+from src.core.reranker import CrossEncoderReranker
 
 
 @dataclass
@@ -64,13 +65,14 @@ class RAGEngine:
         self.db = SQLiteManager()
         self.llm = EmbeddedLLM()
         self.embeddings = EmbeddedEmbeddings()
+        self.reranker = CrossEncoderReranker()  # Cross-encoder for semantic reranking
 
         # Configuration (defaults)
-        self.chunk_size = 512
-        self.chunk_overlap = 50
+        self.chunk_size = 256  # Reduced for better precision
+        self.chunk_overlap = 40  # Reduced overlap with smaller chunks
         self.top_k = 20
         self.similarity_threshold = 0.3
-        self.temperature = 0.3
+        self.temperature = 0.1  # Lower temperature for factual precision
         self.max_tokens = 512
 
         logger.info("RAG Engine initialized")
@@ -422,13 +424,13 @@ class RAGEngine:
             raise
 
         # 2. Hybrid search (FTS5 BM25 + cosine similarity via RRF)
-        # Use only top 5 chunks to reduce multi-document noise
+        # Retrieve top 15 candidates for cross-encoder reranking
         try:
-            # Try hybrid search first (request only top 5 to reduce noise)
+            # Try hybrid search first (get top 15 for reranking)
             search_results = self.db.search_hybrid(
                 query=question,
                 query_embedding=query_embedding,
-                top_k=5,  # Reduced from 20 to 5 for precision
+                top_k=15,  # Retrieve more candidates for reranking
                 bm25_weight=0.5,  # Equal weighting for BM25 and cosine
                 cosine_threshold=0.35  # Filter low-relevance chunks
             )
@@ -438,7 +440,7 @@ class RAGEngine:
                 logger.warning("Hybrid search returned no results, falling back to cosine-only")
                 search_results = self.db.search_cosine_only(
                     query_embedding=query_embedding,
-                    top_k=top_k,
+                    top_k=15,  # Get top 15 for reranking
                     threshold=self.similarity_threshold
                 )
 
@@ -447,11 +449,60 @@ class RAGEngine:
             # Fallback to cosine-only
             search_results = self.db.search_cosine_only(
                 query_embedding=query_embedding,
-                top_k=top_k,
+                top_k=15,  # Get top 15 for reranking
                 threshold=self.similarity_threshold
             )
 
-        logger.info(f"Retrieved {len(search_results)} chunks")
+        logger.info(f"Retrieved {len(search_results)} candidates for reranking")
+
+        # 2b. Cross-encoder reranking for semantic relevance
+        if search_results and self.reranker.is_available():
+            # Extract chunk texts for reranking
+            candidate_texts = [chunk.content for chunk, _ in search_results]
+            candidate_chunks = [chunk for chunk, _ in search_results]
+
+            # Rerank with cross-encoder
+            reranked = self.reranker.rerank(question, candidate_texts)
+            logger.info(f"Reranked {len(reranked)} chunks by semantic relevance")
+
+            # Apply HARD relevance cutoff: keep only chunks with score >= 0.0
+            # Cross-encoder scores range from ~-10 (irrelevant) to ~+15 (highly relevant)
+            # Only semantically relevant chunks (score >= 0.0) are used for LLM context
+            filtered_results = []
+            if reranked:
+                for idx, score in reranked:
+                    if score >= 0.0 and idx < len(candidate_chunks):
+                        filtered_results.append((candidate_chunks[idx], score))
+
+            search_results = filtered_results[:5]  # Keep only top 5 after hard cutoff
+            logger.info(f"After hard relevance cutoff (score >= 0.0): {len(search_results)} chunks")
+
+            # 2c. Neighbor-chunk expansion for cut-off lists/rules
+            # Aggressively expand: for each chunk that passed hard cutoff, fetch next chunk from same doc
+            # This ensures multi-part rules, lists, and heading+body pairs stay intact
+            expanded_results = []
+            seen_indices = set()
+
+            for chunk, score in search_results:
+                expanded_results.append((chunk, score))
+                seen_indices.add((chunk.document_id, chunk.chunk_index))
+
+                # Fetch next chunk from same document (neighbor expansion)
+                # This is aggressive: always try to get the following chunk to complete multi-part rules
+                if len(expanded_results) < 5:  # Still room to add
+                    neighbor = self.db.get_adjacent_chunk(chunk.document_id, chunk.chunk_index, offset=1)
+                    if neighbor and (neighbor.document_id, neighbor.chunk_index) not in seen_indices:
+                        # Always expand if next chunk from same doc (not scored separately, just continuation)
+                        expanded_results.append((neighbor, score))  # Same score as parent
+                        seen_indices.add((neighbor.document_id, neighbor.chunk_index))
+                        logger.debug(f"Neighbor expansion: added chunk {neighbor.chunk_index} after {chunk.chunk_index}")
+
+            search_results = expanded_results
+            logger.info(f"After neighbor expansion: {len(search_results)} chunks")
+        else:
+            # No reranker available, fall back to top 5 from initial retrieval
+            search_results = search_results[:5]
+            logger.warning("Cross-encoder unavailable; using top 5 from BM25+cosine")
 
         # 3. Use search results directly (RRF already ranked them)
         # Note: Don't apply similarity threshold to hybrid RRF scores (different scale than cosine)

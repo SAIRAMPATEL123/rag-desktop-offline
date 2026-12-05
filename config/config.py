@@ -23,7 +23,7 @@ class Config(BaseSettings):
         le=8192,
         description="Context window size"
     )
-    llm_temperature: float = Field(default=0.3, ge=0.0, le=2.0)
+    llm_temperature: float = Field(default=0.1, ge=0.0, le=2.0, description="Lower temperature (0.1) for factual RAG precision")
     llm_top_p: float = Field(default=0.9, ge=0.0, le=1.0)
     llm_max_tokens: int = Field(default=512, ge=128, le=2048)
 
@@ -35,8 +35,8 @@ class Config(BaseSettings):
     embedding_batch_size: int = Field(default=32, ge=1)
 
     # === Chunking Configuration ===
-    chunk_size: int = Field(default=512, ge=100)
-    chunk_overlap: int = Field(default=50, ge=0)
+    chunk_size: int = Field(default=256, ge=100)  # Reduced for better precision with cross-encoder reranking
+    chunk_overlap: int = Field(default=40, ge=0)  # Reduced overlap with smaller chunks
 
     # === Retrieval Configuration ===
     retrieval_top_k: int = Field(default=20, ge=1, le=100)
