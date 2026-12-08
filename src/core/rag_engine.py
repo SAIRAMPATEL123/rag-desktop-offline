@@ -14,6 +14,8 @@ from src.core.sqlite_manager import SQLiteManager, Document, Chunk, ChatMessage
 from src.core.embedded_llm import EmbeddedLLM
 from src.core.embedded_embeddings import EmbeddedEmbeddings
 from src.core.reranker import CrossEncoderReranker
+from src.core.query_decomposer import QueryDecomposer
+from src.core.tabular_query_engine import TabularQueryEngine
 
 
 @dataclass
@@ -66,6 +68,8 @@ class RAGEngine:
         self.llm = EmbeddedLLM()
         self.embeddings = EmbeddedEmbeddings()
         self.reranker = CrossEncoderReranker()  # Cross-encoder for semantic reranking
+        self.query_decomposer = QueryDecomposer(self.db)
+        self.tabular_engine = TabularQueryEngine(self.db)
 
         # Configuration (defaults)
         self.chunk_size = 256  # Reduced for better precision
@@ -127,6 +131,7 @@ class RAGEngine:
                        progress_callback: Optional[Callable[[str, float], None]] = None) -> Tuple[int, int]:
         """
         Ingest a document: load → chunk → embed → store
+        Supports both regular documents (PDF, DOCX, etc.) and spreadsheets (XLSX, CSV)
 
         Args:
             file_path: Path to document
@@ -148,6 +153,10 @@ class RAGEngine:
         file_size = os.path.getsize(file_path)
 
         logger.info(f"Ingesting document: {filename}")
+
+        # Check if this is a spreadsheet
+        if file_type in ['xlsx', 'csv']:
+            return self._ingest_spreadsheet(file_path, progress_callback)
 
         # Progress: 0% - Starting
         if progress_callback:
@@ -322,13 +331,24 @@ class RAGEngine:
             'what documents', 'what files', 'what docs',
             'which documents', 'which files', 'which docs',
             'documents uploaded', 'files uploaded',
+            'what have you uploaded', 'what do i have uploaded',
+            'files i have uploaded', 'files i\'ve ingested', 'files have you ingested',
         }
 
-        # Check if normalized question starts with or contains any explicit listing pattern
-        is_listing_question = any(pattern in normalized for pattern in listing_patterns)
-        is_listing_question = is_listing_question or normalized.startswith('list') or normalized.startswith('show')
+        # Tabular filter keywords that indicate a spreadsheet query, not document listing
+        tabular_keywords = {
+            'where', 'with', 'status', 'bugs', 'issues', 'rows',
+            'empty', 'null', 'missing', 'blank', 'assigned', 'assignee',
+        }
 
-        if is_listing_question:
+        # Check if normalized question contains tabular keywords (don't treat as document listing)
+        has_tabular_keywords = any(keyword in normalized for keyword in tabular_keywords)
+
+        # Check if normalized question contains any explicit listing pattern
+        is_listing_question = any(pattern in normalized for pattern in listing_patterns)
+
+        # Only treat as document listing if it has explicit document/file noun AND no tabular keywords
+        if is_listing_question and not has_tabular_keywords:
             logger.info(f"Detected document listing question")
 
             # Fetch all indexed documents from database
@@ -416,7 +436,83 @@ class RAGEngine:
 
             return response
 
-        # 1. Embed query
+        # 1. Decompose compound queries and route to appropriate engines
+        sub_queries = self.query_decomposer.decompose(question)
+
+        if len(sub_queries) > 1:
+            # Multi-route orchestration
+            return self._handle_multi_route_query(
+                sub_queries, session_id, temperature, max_tokens,
+                cancel_event, stream_callback
+            )
+
+        # Single query - check if tabular, otherwise use RAG pipeline
+        if sub_queries and sub_queries[0]['type'] == 'tabular_exact':
+            # Route single tabular query to TabularQueryEngine
+            try:
+                all_results = []
+                docs = self.db.get_all_documents()
+
+                # Search across all documents and sheets
+                for doc in docs:
+                    schemas = self.db.get_spreadsheet_schemas(doc.id)
+                    if schemas:
+                        # Get results from all sheets in this document
+                        doc_results = self.tabular_engine.execute_tabular_query_multi_sheet(
+                            question,
+                            doc.id
+                        )
+                        if doc_results:
+                            # Tag each result with document name for provenance
+                            for result in doc_results:
+                                result['document_name'] = doc.filename
+                            all_results.extend(doc_results)
+
+                # If we found any results, format and return
+                if all_results:
+                    # Group by document if multiple documents
+                    if len({r['document_name'] for r in all_results}) > 1:
+                        # Multiple documents: format with document labels
+                        formatted_lines = []
+                        for result in all_results:
+                            doc_name = result['document_name']
+                            sheet_name = result.get('sheet_name', 'Sheet')
+                            row_number = result['row_number']
+                            row_dict = result['data']
+                            columns = result['columns']
+
+                            formatted_lines.append(f"[{doc_name} | Sheet: {sheet_name} | Row: {row_number}]")
+                            for col in columns:
+                                val = row_dict.get(col, '')
+                                if isinstance(val, float) and val.is_integer():
+                                    val = int(val)
+                                if val is not None and str(val).strip():
+                                    formatted_lines.append(f"  {col}: {val}")
+                            formatted_lines.append("")
+                        formatted = f"Found {len(all_results)} matching rows:\n\n" + "\n".join(formatted_lines)
+                    else:
+                        # Single document: use standard formatting
+                        doc_name = all_results[0]['document_name']
+                        formatted = self.tabular_engine.format_results_as_text(all_results, doc_name)
+
+                    response = RAGResponse(
+                        question=question,
+                        answer=formatted,
+                        sources=[],
+                        cancelled=False
+                    )
+                    if session_id:
+                        self._store_chat_message(session_id, question, formatted, [])
+                    logger.info(f"Tabular query returned {len(all_results)} rows from {len({r['document_name'] for r in all_results})} document(s)")
+                    return response
+            except Exception as e:
+                logger.warning(f"Tabular routing failed: {e}, falling back to RAG")
+                import traceback
+                traceback.print_exc()
+                # Fall through to RAG pipeline
+
+        # Single semantic query - use existing RAG pipeline
+        # 2. Embed query
         try:
             query_embedding = self.embeddings.embed_query(question)
         except Exception as e:
@@ -478,6 +574,7 @@ class RAGEngine:
             logger.info(f"After hard relevance cutoff (score >= 0.0): {len(search_results)} chunks")
 
             # 2c. Neighbor-chunk expansion for cut-off lists/rules
+            # (SKIP for spreadsheet rows to prevent cross-row bleed)
             # Aggressively expand: for each chunk that passed hard cutoff, fetch next chunk from same doc
             # This ensures multi-part rules, lists, and heading+body pairs stay intact
             expanded_results = []
@@ -486,6 +583,10 @@ class RAGEngine:
             for chunk, score in search_results:
                 expanded_results.append((chunk, score))
                 seen_indices.add((chunk.document_id, chunk.chunk_index))
+
+                # NEVER apply neighbor expansion to table rows (prevents Row N+1 bleed)
+                if chunk.chunk_type == "table_row":
+                    continue
 
                 # Fetch next chunk from same document (neighbor expansion)
                 # This is aggressive: always try to get the following chunk to complete multi-part rules
@@ -604,6 +705,120 @@ class RAGEngine:
 
         return response
 
+    def _handle_multi_route_query(self, sub_queries: List[Dict[str, Any]],
+                                 session_id: Optional[int],
+                                 temperature: float,
+                                 max_tokens: int,
+                                 cancel_event: Optional[threading.Event],
+                                 stream_callback: Optional[Callable[[str], None]]) -> RAGResponse:
+        """
+        Execute multiple sub-queries through appropriate routes (tabular or semantic)
+        and combine results with clean section labels
+        """
+        combined_answer = ""
+        all_sources = []
+        full_question = " ".join([sq['text'] for sq in sub_queries])
+
+        # Get available spreadsheet schemas
+        try:
+            docs = self.db.get_all_documents()
+            available_schemas = []
+            for doc in docs:
+                schemas = self.db.get_spreadsheet_schemas(doc.id)
+                available_schemas.extend(schemas)
+        except Exception:
+            available_schemas = []
+
+        for idx, sub_query in enumerate(sub_queries):
+            if cancel_event and cancel_event.is_set():
+                logger.info("Query cancelled during multi-route execution")
+                break
+
+            logger.info(f"Executing sub-query {idx + 1}: {sub_query['text'][:60]}...")
+
+            # Route based on type
+            if sub_query['type'] == 'tabular_exact' and available_schemas:
+                # Route to tabular engine - search across all sheets
+                try:
+                    all_results = []
+
+                    # Group schemas by document
+                    docs_to_check = {}
+                    for schema in available_schemas:
+                        doc_id = schema['document_id']
+                        if doc_id not in docs_to_check:
+                            docs_to_check[doc_id] = []
+                        docs_to_check[doc_id].append(schema)
+
+                    # Execute query on all documents
+                    for doc_id, schemas in docs_to_check.items():
+                        doc = self.db.get_document_by_id(doc_id)
+                        doc_name = doc.filename if doc else "Unknown"
+
+                        # Get results from all sheets in this document
+                        doc_results = self.tabular_engine.execute_tabular_query_multi_sheet(
+                            sub_query['text'],
+                            doc_id
+                        )
+                        if doc_results:
+                            # Tag each result with document name
+                            for result in doc_results:
+                                result['document_name'] = doc_name
+                            all_results.extend(doc_results)
+
+                    # Format and add to combined answer if we have results
+                    if all_results:
+                        formatted = self.tabular_engine.format_results_as_text(
+                            all_results,
+                            all_results[0]['document_name']
+                        )
+                        combined_answer += f"### Part {idx + 1}: {sub_query['text']}\n\n{formatted}\n"
+
+                except Exception as e:
+                    logger.warning(f"Tabular query failed: {e}, falling back to RAG")
+                    # Fall through to RAG
+
+            if not any(f"### Part {idx + 1}" in combined_answer for _ in [1]):
+                # Fall back to semantic/RAG route
+                try:
+                    rag_response = self.query(
+                        sub_query['text'],
+                        session_id=None,  # Don't store intermediate queries
+                        top_k=self.top_k,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        cancel_event=cancel_event,
+                        stream_callback=stream_callback
+                    )
+
+                    if rag_response.cancelled:
+                        return RAGResponse(
+                            question=full_question,
+                            answer="[Generation cancelled by user]",
+                            sources=all_sources,
+                            cancelled=True
+                        )
+
+                    combined_answer += f"### Part {idx + 1}: {sub_query['text']}\n\n{rag_response.answer}\n"
+                    all_sources.extend(rag_response.sources)
+
+                except Exception as e:
+                    logger.error(f"Sub-query failed: {e}")
+                    combined_answer += f"### Part {idx + 1}: Error\n\nCould not process this question.\n"
+
+        # Store combined response
+        response = RAGResponse(
+            question=full_question,
+            answer=combined_answer,
+            sources=all_sources,
+            cancelled=False
+        )
+
+        if session_id:
+            self._store_chat_message(session_id, full_question, combined_answer, all_sources)
+
+        return response
+
     def _store_chat_message(self, session_id: int, question: str,
                            answer: str, sources: List[Source]):
         """Store question and answer in chat history"""
@@ -676,3 +891,165 @@ class RAGEngine:
     def get_stats(self) -> Dict[str, Any]:
         """Get database statistics"""
         return self.db.get_stats()
+
+    # === Spreadsheet Ingestion ===
+
+    def _ingest_spreadsheet(self, file_path: str,
+                           progress_callback: Optional[Callable[[str, float], None]] = None) -> Tuple[int, int]:
+        """
+        Ingest Excel/CSV spreadsheet with dual-path storage:
+        1. Store schemas and row data in tabular tables (SQLite for deterministic querying)
+        2. Store serialized chunks with embeddings (for semantic search)
+
+        Returns:
+            (document_id, chunks_count)
+        """
+        filename = Path(file_path).name
+        file_type = Path(file_path).suffix.lower().lstrip('.')
+        file_size = os.path.getsize(file_path)
+        doc_hash = self._compute_hash(file_path)
+
+        logger.info(f"Ingesting spreadsheet: {filename}")
+
+        # Progress: 0% - Loading
+        if progress_callback:
+            progress_callback(f"Loading {filename}...", 0.0)
+
+        # 1. Parse spreadsheet
+        try:
+            from src.ingestion.spreadsheet_parser import SpreadsheetParser
+            parser = SpreadsheetParser()
+            parsed_sheets = parser.parse_file(file_path)['sheets']
+
+            if not parsed_sheets:
+                raise ValueError(f"Spreadsheet {filename} has no data")
+
+        except Exception as e:
+            logger.error(f"Failed to parse spreadsheet: {e}")
+            doc = Document(
+                id=None,
+                filename=filename,
+                file_path=file_path,
+                file_type=file_type,
+                file_size=file_size,
+                doc_hash=doc_hash,
+                page_count=None,
+                status='error',
+                error_message=str(e),
+                created_at=None,
+                indexed_at=None
+            )
+            doc_id = self.db.add_document(doc)
+            raise
+
+        # Progress: 20% - Parsed
+        if progress_callback:
+            progress_callback(f"Storing {filename}...", 0.2)
+
+        # 2. Create document record
+        doc = Document(
+            id=None,
+            filename=filename,
+            file_path=file_path,
+            file_type=file_type,
+            file_size=file_size,
+            doc_hash=doc_hash,
+            page_count=len(parsed_sheets),
+            status='processing',
+            error_message=None,
+            created_at=None,
+            indexed_at=None
+        )
+        doc_id = self.db.add_document(doc)
+        logger.info(f"Created document record: ID={doc_id}")
+
+        # 3. Save schemas and row data to tabular tables
+        try:
+            for sheet_info in parsed_sheets:
+                sheet_name = sheet_info['name']
+                columns = sheet_info['columns']
+                rows = sheet_info['rows']
+
+                # Save schema
+                self.db.save_spreadsheet_schema(doc_id, sheet_name, columns, len(rows))
+                logger.info(f"Saved schema for sheet '{sheet_name}': {len(columns)} columns, {len(rows)} rows")
+
+                # Save rows
+                self.db.save_spreadsheet_rows(doc_id, sheet_name, rows)
+                logger.info(f"Saved {len(rows)} rows for sheet '{sheet_name}'")
+
+        except Exception as e:
+            logger.error(f"Failed to save spreadsheet schemas/rows: {e}")
+            self.db.update_document_status(doc_id, 'error', str(e))
+            # Clean up: delete document if mid-ingestion failure
+            try:
+                self.db.delete_document(doc_id)
+                logger.info(f"Cleaned up failed document record: ID={doc_id}")
+            except Exception as cleanup_err:
+                logger.warning(f"Failed to cleanup document record: {cleanup_err}")
+            raise
+
+        # Progress: 40% - Embedding
+        if progress_callback:
+            progress_callback(f"Embedding {filename}...", 0.4)
+
+        # 4. Serialize sheets into chunks and generate embeddings
+        try:
+            chunks_to_store = parser.serialize_rows_as_chunks(parsed_sheets, filename)
+            logger.info(f"Created {len(chunks_to_store)} chunks from {len(parsed_sheets)} sheets")
+
+            # Extract texts and generate embeddings
+            chunk_texts = [chunk_text for chunk_text, _ in chunks_to_store]
+            embeddings = self.embeddings.embed_documents(chunk_texts, batch_size=32)
+            logger.info(f"Generated embeddings for {len(chunk_texts)} chunks")
+
+        except Exception as e:
+            logger.error(f"Failed to embed chunks: {e}")
+            self.db.update_document_status(doc_id, 'error', str(e))
+            # Clean up: delete document if mid-ingestion failure
+            try:
+                self.db.delete_document(doc_id)
+                logger.info(f"Cleaned up failed document record: ID={doc_id}")
+            except Exception as cleanup_err:
+                logger.warning(f"Failed to cleanup document record: {cleanup_err}")
+            raise
+
+        # Progress: 70% - Storing chunks
+        if progress_callback:
+            progress_callback(f"Indexing {filename}...", 0.7)
+
+        # 5. Store chunks in SQLite with metadata
+        try:
+            db_chunks = []
+            for (chunk_text, chunk_metadata), embedding in zip(chunks_to_store, embeddings):
+                chunk = Chunk(
+                    id=None,
+                    document_id=doc_id,
+                    page=chunk_metadata.get('row_number'),  # Use row number as "page"
+                    chunk_index=len(db_chunks),
+                    content=chunk_text,
+                    token_count=len(chunk_text) // 4,  # Rough estimate
+                    embedding=embedding,
+                    chunk_type=chunk_metadata.get('chunk_type', 'table_row'),
+                    metadata=chunk_metadata
+                )
+                db_chunks.append(chunk)
+
+            self.db.add_chunks(db_chunks)
+            logger.info(f"Stored {len(db_chunks)} chunks in database")
+
+        except Exception as e:
+            logger.error(f"Failed to store chunks: {e}")
+            self.db.update_document_status(doc_id, 'error', str(e))
+            raise
+
+        # Progress: 100% - Complete
+        if progress_callback:
+            progress_callback(f"Indexed {filename}", 1.0)
+
+        # Update document status
+        self.db.update_document_status(doc_id, 'indexed')
+
+        logger.info(f"Spreadsheet ingested successfully: {filename} ({len(db_chunks)} chunks)")
+
+        return doc_id, len(db_chunks)
