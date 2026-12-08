@@ -197,7 +197,7 @@ class DocumentsManager(QWidget):
             self,
             "Select Documents",
             "",
-            "Documents (*.pdf *.docx *.txt *.md *.json *.html);;All Files (*.*)"
+            "Documents (*.pdf *.docx *.txt *.md *.json *.html *.xlsx *.csv);;All Files (*.*)"
         )
 
         if file_paths:
@@ -362,7 +362,7 @@ class DocumentsManager(QWidget):
             files = [url.toLocalFile() for url in event.mimeData().urls()]
 
             # Filter for supported files
-            supported_exts = ['.pdf', '.docx', '.txt', '.md', '.json', '.html']
+            supported_exts = ['.pdf', '.docx', '.txt', '.md', '.json', '.html', '.xlsx', '.csv']
             valid_files = []
             unsupported_files = []
 

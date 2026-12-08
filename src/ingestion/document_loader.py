@@ -73,6 +73,15 @@ class DocumentLoader:
             return self._load_html(file_path)
         elif suffix == '.json':
             return self._load_json(file_path)
+        elif suffix in ['.xlsx', '.csv']:
+            # Spreadsheets are handled separately in RAGEngine.ingest_document()
+            # Return a marker document indicating this is a spreadsheet
+            return Document(
+                content=f"[SPREADSHEET: {Path(file_path).name}]",
+                source=file_path,
+                doc_type='spreadsheet',
+                metadata={'file_path': file_path, 'is_spreadsheet': True}
+            )
         else:
             raise ValueError(f"Unsupported file type: {suffix}")
     

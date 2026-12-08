@@ -43,6 +43,8 @@ class Chunk:
     content: str
     token_count: int
     embedding: np.ndarray
+    chunk_type: str = "document"  # "document" or "table_row" or "table_schema"
+    metadata: Optional[Dict[str, Any]] = None  # Optional metadata for special chunks
 
 
 @dataclass
@@ -153,6 +155,8 @@ class SQLiteManager:
                     content TEXT NOT NULL,
                     token_count INTEGER NOT NULL,
                     embedding BLOB NOT NULL,
+                    chunk_type TEXT DEFAULT 'document',
+                    metadata_json TEXT,
                     FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
                 )
             """)
@@ -197,6 +201,54 @@ class SQLiteManager:
                 CREATE INDEX IF NOT EXISTS idx_messages_session
                 ON chat_messages(session_id, created_at)
             """)
+
+            # Spreadsheet schemas table (for Excel/CSV metadata)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS spreadsheet_schemas (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id INTEGER NOT NULL,
+                    sheet_name TEXT NOT NULL,
+                    columns_json TEXT NOT NULL,
+                    row_count INTEGER NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+                )
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_spreadsheet_schemas_document
+                ON spreadsheet_schemas(document_id)
+            """)
+
+            # Spreadsheet rows table (for Excel/CSV row data)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS spreadsheet_rows (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id INTEGER NOT NULL,
+                    sheet_name TEXT NOT NULL,
+                    row_number INTEGER NOT NULL,
+                    row_json TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+                )
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_spreadsheet_rows_document
+                ON spreadsheet_rows(document_id, sheet_name)
+            """)
+
+            # Add migration: Add chunk_type and metadata_json columns if missing
+            try:
+                cursor.execute("SELECT chunk_type FROM chunks LIMIT 1")
+            except Exception:
+                # Columns don't exist, add them
+                try:
+                    cursor.execute("ALTER TABLE chunks ADD COLUMN chunk_type TEXT DEFAULT 'document'")
+                except Exception:
+                    pass  # Column might already exist
+                try:
+                    cursor.execute("ALTER TABLE chunks ADD COLUMN metadata_json TEXT")
+                except Exception:
+                    pass  # Column might already exist
 
             conn.commit()
             logger.info("Database schema initialized")
@@ -268,12 +320,23 @@ class SQLiteManager:
         target_index = chunk_index + offset
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, document_id, page, chunk_index, content, token_count, embedding
-                FROM chunks
-                WHERE document_id = ? AND chunk_index = ?
-                LIMIT 1
-            """, (document_id, target_index))
+            try:
+                cursor.execute("""
+                    SELECT id, document_id, page, chunk_index, content, token_count, embedding,
+                           chunk_type, metadata_json
+                    FROM chunks
+                    WHERE document_id = ? AND chunk_index = ?
+                    LIMIT 1
+                """, (document_id, target_index))
+            except Exception:
+                # Fallback for older databases without chunk_type column
+                cursor.execute("""
+                    SELECT id, document_id, page, chunk_index, content, token_count, embedding
+                    FROM chunks
+                    WHERE document_id = ? AND chunk_index = ?
+                    LIMIT 1
+                """, (document_id, target_index))
+
             row = cursor.fetchone()
             return self._row_to_chunk(row) if row else None
 
@@ -324,13 +387,15 @@ class SQLiteManager:
             for chunk in chunks:
                 # Serialize embedding to bytes
                 embedding_bytes = chunk.embedding.tobytes()
+                metadata_json = json.dumps(chunk.metadata) if chunk.metadata else None
 
                 cursor.execute("""
                     INSERT INTO chunks (document_id, page, chunk_index, content,
-                                      token_count, embedding)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                                      token_count, embedding, chunk_type, metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, (chunk.document_id, chunk.page, chunk.chunk_index,
-                      chunk.content, chunk.token_count, embedding_bytes))
+                      chunk.content, chunk.token_count, embedding_bytes,
+                      chunk.chunk_type, metadata_json))
 
                 # Insert into FTS5
                 chunk_id = cursor.lastrowid
@@ -356,6 +421,20 @@ class SQLiteManager:
         # Deserialize embedding from bytes
         embedding = np.frombuffer(row['embedding'], dtype=np.float32)
 
+        # Handle backward compatibility with older database schemas
+        try:
+            metadata_json = row['metadata_json']
+            metadata = json.loads(metadata_json) if metadata_json else None
+        except (KeyError, TypeError, IndexError):
+            # Older schema without this column
+            metadata = None
+
+        try:
+            chunk_type = row['chunk_type']
+        except (KeyError, TypeError, IndexError):
+            # Older schema without this column
+            chunk_type = 'document'
+
         return Chunk(
             id=row['id'],
             document_id=row['document_id'],
@@ -363,7 +442,9 @@ class SQLiteManager:
             chunk_index=row['chunk_index'],
             content=row['content'],
             token_count=row['token_count'],
-            embedding=embedding
+            embedding=embedding,
+            chunk_type=chunk_type,
+            metadata=metadata
         )
 
     # === Hybrid Search (FTS5 BM25 + Cosine Similarity with RRF) ===
@@ -389,12 +470,14 @@ class SQLiteManager:
             cursor = conn.cursor()
 
             # 1. BM25 keyword search via FTS5 (with sanitized query)
-            # Extract alphanumeric tokens and wrap in quotes for FTS5
-            tokens = re.findall(r"\w+", query)
+            # Extract tokens including hyphenated ones (like IM-1320, AI-12196)
+            # Pattern: alphanumeric, plus internal hyphens/underscores
+            tokens = re.findall(r"\w+(?:[\-_]\w+)*", query)
             bm25_results = {}
 
             if tokens:
                 # Create FTS5-safe query by wrapping each token in quotes
+                # This prevents FTS5 from interpreting - as the NOT operator
                 fts_query = " ".join(f'"{token}"' for token in tokens)
 
                 try:
@@ -623,3 +706,92 @@ class SQLiteManager:
                 "chat_messages": message_count,
                 "db_path": self.db_path
             }
+
+    # === Spreadsheet Operations ===
+
+    def save_spreadsheet_schema(self, document_id: int, sheet_name: str,
+                               columns: List[str], row_count: int):
+        """Save spreadsheet schema metadata"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            columns_json = json.dumps(columns, default=str)
+            cursor.execute("""
+                INSERT INTO spreadsheet_schemas (document_id, sheet_name, columns_json, row_count)
+                VALUES (?, ?, ?, ?)
+            """, (document_id, sheet_name, columns_json, row_count))
+            conn.commit()
+
+    def save_spreadsheet_rows(self, document_id: int, sheet_name: str,
+                             rows_data: List[Tuple[int, Dict[str, Any]]]):
+        """Batch insert spreadsheet rows with safety net for JSON serialization"""
+        if not rows_data:
+            return
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            for row_number, row_dict in rows_data:
+                # Use default=str as safety net for unexpected types
+                row_json = json.dumps(row_dict, default=str)
+                cursor.execute("""
+                    INSERT INTO spreadsheet_rows (document_id, sheet_name, row_number, row_json)
+                    VALUES (?, ?, ?, ?)
+                """, (document_id, sheet_name, row_number, row_json))
+            conn.commit()
+
+    def get_spreadsheet_schemas(self, document_id: int) -> List[Dict[str, Any]]:
+        """Get all schemas for a document"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT id, document_id, sheet_name, columns_json, row_count, created_at
+                FROM spreadsheet_schemas
+                WHERE document_id = ?
+                ORDER BY sheet_name
+            """, (document_id,))
+            rows = cursor.fetchall()
+            return [{
+                'id': row[0],
+                'document_id': row[1],
+                'sheet_name': row[2],
+                'columns': json.loads(row[3]),
+                'row_count': row[4],
+                'created_at': row[5]
+            } for row in rows]
+
+    def query_spreadsheet_rows(self, document_id: int, sheet_name: str,
+                              filter_col: Optional[str] = None,
+                              filter_value: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Query spreadsheet rows with optional filtering"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+
+            if filter_col and filter_value:
+                cursor.execute("""
+                    SELECT row_number, row_json FROM spreadsheet_rows
+                    WHERE document_id = ? AND sheet_name = ?
+                    ORDER BY row_number
+                """, (document_id, sheet_name))
+            else:
+                cursor.execute("""
+                    SELECT row_number, row_json FROM spreadsheet_rows
+                    WHERE document_id = ? AND sheet_name = ?
+                    ORDER BY row_number
+                """, (document_id, sheet_name))
+
+            rows = cursor.fetchall()
+            results = []
+            for row_number, row_json in rows:
+                row_dict = json.loads(row_json)
+
+                # Apply client-side filtering if needed
+                if filter_col and filter_value:
+                    col_value = row_dict.get(filter_col, '')
+                    if str(col_value).lower() != str(filter_value).lower():
+                        continue
+
+                results.append({
+                    'row_number': row_number,
+                    'data': row_dict
+                })
+
+            return results

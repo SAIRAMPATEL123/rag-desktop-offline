@@ -30,6 +30,7 @@ beautifulsoup4==4.12.2  # HTML parsing
 lxml>=4.9.3  # XML/HTML
 markdown2==2.4.10  # Markdown
 chardet==5.2.0  # Encoding detection
+openpyxl>=3.1.0  # Excel XLSX parsing
 
 # === UTILITIES ===
 python-dotenv==1.0.0
