@@ -150,6 +150,10 @@ class QueryDecomposer:
 
         # Tabular patterns (high confidence indicators)
         tabular_patterns = [
+            # Aggregation queries (COUNT, GROUP BY, SUM, AVG)
+            r'\b(how many|count|how much|total|sum|average|avg|group by|breakdown)\b',  # Aggregations
+            r'\bby\s+\w+',  # "by <column>" pattern
+
             # Explicit filtering patterns
             r'\b(all|show|list|get|find)\b.*\b(where|with|having)\b',  # "show X where"
             r'\bwhere\s+(?:\w+\s+)*\w+\s+(?:is|=|equals)',              # "where X is/="

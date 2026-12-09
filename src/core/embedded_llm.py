@@ -283,7 +283,7 @@ ANSWER:"""
         used_tokens = 0
 
         # Count tokens in fixed parts
-        preamble = """Answer strictly from the provided context. IMPORTANT: Never answer with just a section title or heading—always include the specific requirements, numbers, and rules from the paragraphs below it. When answering questions about multiple items, limits, or rules: list each item and its exact value separately. Never merge different values or omit stated numbers. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
+        preamble = """Answer strictly from the provided context. IMPORTANT: Never answer with just a section title or heading—always include the specific requirements, numbers, and rules from the paragraphs below it. When answering questions about multiple items, limits, or rules: list each item and its exact value separately. Never merge different values or omit stated numbers. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. When answering about a ticket, record, or item from the context, always include its exact identifier/key (e.g., Issue key, ticket ID like EI-3648, AI-11773) if present in the context. If context doesn't contain the answer, say "I don't have enough information to answer this question."
 
 CONTEXT:
 """
@@ -318,7 +318,7 @@ ANSWER:"""
         context = "".join(context_parts)
 
         # Build final prompt with stricter instructions
-        prompt = f"""Answer strictly from the provided context. IMPORTANT: Never answer with just a section title or heading—always include the specific requirements, numbers, and rules from the paragraphs below it. When answering questions about multiple items, limits, or rules: list each item and its exact value separately. Never merge different values or omit stated numbers. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
+        prompt = f"""Answer strictly from the provided context. IMPORTANT: Never answer with just a section title or heading—always include the specific requirements, numbers, and rules from the paragraphs below it. When answering questions about multiple items, limits, or rules: list each item and its exact value separately. Never merge different values or omit stated numbers. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. When answering about a ticket, record, or item from the context, always include its exact identifier/key (e.g., Issue key, ticket ID like EI-3648, AI-11773) if present in the context. If context doesn't contain the answer, say "I don't have enough information to answer this question."
 
 CONTEXT:
 {context}
@@ -408,7 +408,7 @@ ANSWER:"""
         context = "".join(context_parts)
 
         # Build final prompt with stricter instructions
-        prompt = f"""Answer strictly from the provided context. IMPORTANT: Never answer with just a section title or heading—always include the specific requirements, numbers, and rules from the paragraphs below it. When answering questions about multiple items, limits, or rules: list each item and its exact value separately. Never merge different values or omit stated numbers. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. If context doesn't contain the answer, say "I don't have enough information to answer this question."
+        prompt = f"""Answer strictly from the provided context. IMPORTANT: Never answer with just a section title or heading—always include the specific requirements, numbers, and rules from the paragraphs below it. When answering questions about multiple items, limits, or rules: list each item and its exact value separately. Never merge different values or omit stated numbers. Pay close attention to exclusions, 'not eligible' rules, and conditions. If an item is excluded or not eligible, state clearly. When answering about a ticket, record, or item from the context, always include its exact identifier/key (e.g., Issue key, ticket ID like EI-3648, AI-11773) if present in the context. If context doesn't contain the answer, say "I don't have enough information to answer this question."
 
 CONTEXT:
 {context}

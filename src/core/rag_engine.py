@@ -450,23 +450,76 @@ class RAGEngine:
         if sub_queries and sub_queries[0]['type'] == 'tabular_exact':
             # Route single tabular query to TabularQueryEngine
             try:
-                all_results = []
-                docs = self.db.get_all_documents()
+                # First check if this is an aggregation query
+                agg_type = self.tabular_engine.detect_aggregation_type(question)
 
-                # Search across all documents and sheets
-                for doc in docs:
-                    schemas = self.db.get_spreadsheet_schemas(doc.id)
-                    if schemas:
-                        # Get results from all sheets in this document
-                        doc_results = self.tabular_engine.execute_tabular_query_multi_sheet(
-                            question,
-                            doc.id
+                if agg_type:
+                    # Handle aggregation query
+                    all_agg_results = []
+                    docs = self.db.get_all_documents()
+
+                    for doc in docs:
+                        schemas = self.db.get_spreadsheet_schemas(doc.id)
+                        if not schemas:
+                            continue
+
+                        # Execute appropriate aggregation
+                        if agg_type == 'count':
+                            agg_result = self.tabular_engine.execute_count_aggregation(question, doc.id)
+                        elif agg_type == 'group_by':
+                            agg_result = self.tabular_engine.execute_group_by_aggregation(question, doc.id)
+                        elif agg_type in ['sum', 'avg']:
+                            agg_result = self.tabular_engine.execute_sum_aggregation(question, doc.id)
+                        else:
+                            agg_result = None
+
+                        if agg_result:
+                            agg_result['document_name'] = doc.filename
+                            all_agg_results.append(agg_result)
+
+                    # Format aggregation results as Markdown
+                    if all_agg_results:
+                        formatted_lines = []
+                        for agg_result in all_agg_results:
+                            doc_name = agg_result['document_name']
+                            formatted = self.tabular_engine.format_aggregation_result_as_text(agg_result, doc_name)
+                            if len(all_agg_results) > 1:
+                                formatted_lines.append(f"**From {doc_name}:**")
+                                formatted_lines.append(formatted)
+                            else:
+                                formatted_lines.append(formatted)
+                        answer = "\n\n".join(formatted_lines)
+
+                        response = RAGResponse(
+                            question=question,
+                            answer=answer,
+                            sources=[],
+                            cancelled=False
                         )
-                        if doc_results:
-                            # Tag each result with document name for provenance
-                            for result in doc_results:
-                                result['document_name'] = doc.filename
-                            all_results.extend(doc_results)
+
+                        if session_id:
+                            self._store_chat_message(session_id, question, answer, [])
+
+                        return response
+                else:
+                    # Regular tabular filter query
+                    all_results = []
+                    docs = self.db.get_all_documents()
+
+                    # Search across all documents and sheets
+                    for doc in docs:
+                        schemas = self.db.get_spreadsheet_schemas(doc.id)
+                        if schemas:
+                            # Get results from all sheets in this document
+                            doc_results = self.tabular_engine.execute_tabular_query_multi_sheet(
+                                question,
+                                doc.id
+                            )
+                            if doc_results:
+                                # Tag each result with document name for provenance
+                                for result in doc_results:
+                                    result['document_name'] = doc.filename
+                                all_results.extend(doc_results)
 
                 # If we found any results, format and return
                 if all_results:
