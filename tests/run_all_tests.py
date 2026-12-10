@@ -115,6 +115,7 @@ def run_all_tests() -> bool:
         "test_multisheet_aggregation.py",
         "test_7_queries.py",
         "test_tabular_aggregations.py",
+        "test_doc_scoping.py",
         "test_e2e_real.py",
     ]
 

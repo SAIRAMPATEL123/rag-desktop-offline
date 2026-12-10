@@ -50,7 +50,8 @@ class ChatWorker(QRunnable):
                  cancel_event: Optional[threading.Event] = None,
                  top_k: Optional[int] = None,
                  temperature: Optional[float] = None,
-                 max_tokens: Optional[int] = None):
+                 max_tokens: Optional[int] = None,
+                 document_ids: Optional[list] = None):
         super().__init__()
         self.rag_engine = rag_engine
         self.question = question
@@ -59,6 +60,7 @@ class ChatWorker(QRunnable):
         self.top_k = top_k
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.document_ids = document_ids
         self.signals = ChatSignals()
 
         # Enable auto-delete after run completes
@@ -86,7 +88,8 @@ class ChatWorker(QRunnable):
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
                 cancel_event=self.cancel_event,
-                stream_callback=stream_callback
+                stream_callback=stream_callback,
+                document_ids=self.document_ids
             )
 
             if response.cancelled:

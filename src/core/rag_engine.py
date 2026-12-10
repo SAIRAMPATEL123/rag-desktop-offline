@@ -286,7 +286,8 @@ class RAGEngine:
              temperature: Optional[float] = None,
              max_tokens: Optional[int] = None,
              cancel_event: Optional[threading.Event] = None,
-             stream_callback: Optional[Callable[[str], None]] = None) -> RAGResponse:
+             stream_callback: Optional[Callable[[str], None]] = None,
+             document_ids: Optional[List[int]] = None) -> RAGResponse:
         """
         Answer a question using RAG pipeline
 
@@ -298,6 +299,11 @@ class RAGEngine:
         5. Build prompt with context
         6. Generate answer with LLM (streaming)
         7. Store in chat history (if session_id provided)
+
+        Args:
+            document_ids: Optional list of document IDs to scope search to.
+                         If None (default), searches all documents.
+                         If empty list, returns message indicating no documents selected.
 
         Args:
             question: User question
@@ -314,11 +320,35 @@ class RAGEngine:
         if not self.is_ready():
             raise RuntimeError("RAG engine not ready. Initialize models first.")
 
+        # Check if document_ids is explicitly empty (no documents selected)
+        if document_ids is not None and len(document_ids) == 0:
+            response = RAGResponse(
+                question=question,
+                answer="No documents are selected for search. Please select one or more documents to query.",
+                sources=[],
+                cancelled=False
+            )
+            if session_id:
+                self._store_chat_message(session_id, question, response.answer, [])
+            return response
+
         top_k = top_k or self.top_k
         temperature = temperature or self.temperature
         max_tokens = max_tokens or self.max_tokens
 
-        logger.info(f"Query: {question[:100]}...")
+        # Parse @filename mentions and extract document_ids from them
+        cleaned_question, at_mention_doc_ids = self.query_decomposer.parse_at_mentions(question)
+        if at_mention_doc_ids:
+            # If @mention provides document_ids, use them (or intersect with UI-selected)
+            if document_ids:
+                # Intersect: only documents mentioned in both
+                document_ids = [d for d in document_ids if d in at_mention_doc_ids]
+            else:
+                # Use only @mention documents
+                document_ids = at_mention_doc_ids
+            question = cleaned_question  # Use cleaned question without @mentions
+
+        logger.info(f"Query: {question[:100]}... (document_ids={document_ids})")
 
         # 0. Check for document listing questions (typo-tolerant, explicit phrases only)
         normalized = question.lower().strip().rstrip('.,!?;:')
@@ -457,6 +487,9 @@ class RAGEngine:
                     # Handle aggregation query
                     all_agg_results = []
                     docs = self.db.get_all_documents()
+                    # Filter to scoped documents if specified
+                    if document_ids:
+                        docs = [d for d in docs if d.id in document_ids]
 
                     for doc in docs:
                         schemas = self.db.get_spreadsheet_schemas(doc.id)
@@ -479,16 +512,33 @@ class RAGEngine:
 
                     # Format aggregation results as Markdown
                     if all_agg_results:
-                        formatted_lines = []
-                        for agg_result in all_agg_results:
-                            doc_name = agg_result['document_name']
-                            formatted = self.tabular_engine.format_aggregation_result_as_text(agg_result, doc_name)
-                            if len(all_agg_results) > 1:
-                                formatted_lines.append(f"**From {doc_name}:**")
-                                formatted_lines.append(formatted)
-                            else:
-                                formatted_lines.append(formatted)
-                        answer = "\n\n".join(formatted_lines)
+                        # For COUNT aggregations with multiple documents, combine totals
+                        if agg_type == 'count' and len(all_agg_results) > 1:
+                            # Combine counts from all documents
+                            combined_total = sum(r.get('total', 0) for r in all_agg_results)
+                            combined_per_sheet = {}
+                            for agg_result in all_agg_results:
+                                for sheet, count in agg_result.get('per_sheet', {}).items():
+                                    combined_per_sheet[sheet] = combined_per_sheet.get(sheet, 0) + count
+
+                            answer = f"""**Count Result ({all_agg_results[0].get('filter_applied', 'no filters')}):**
+- **Total:** {combined_total} rows
+
+**Per Sheet:**"""
+                            for sheet, count in sorted(combined_per_sheet.items()):
+                                answer += f"\n- {sheet}: {count} rows"
+                        else:
+                            # Single document or scoped query: show individual results
+                            formatted_lines = []
+                            for agg_result in all_agg_results:
+                                doc_name = agg_result['document_name']
+                                formatted = self.tabular_engine.format_aggregation_result_as_text(agg_result, doc_name)
+                                if len(all_agg_results) > 1:
+                                    formatted_lines.append(f"**From {doc_name}:**")
+                                    formatted_lines.append(formatted)
+                                else:
+                                    formatted_lines.append(formatted)
+                            answer = "\n\n".join(formatted_lines)
 
                         response = RAGResponse(
                             question=question,
@@ -505,6 +555,9 @@ class RAGEngine:
                     # Regular tabular filter query
                     all_results = []
                     docs = self.db.get_all_documents()
+                    # Filter to scoped documents if specified
+                    if document_ids:
+                        docs = [d for d in docs if d.id in document_ids]
 
                     # Search across all documents and sheets
                     for doc in docs:
@@ -581,7 +634,8 @@ class RAGEngine:
                 query_embedding=query_embedding,
                 top_k=15,  # Retrieve more candidates for reranking
                 bm25_weight=0.5,  # Equal weighting for BM25 and cosine
-                cosine_threshold=0.35  # Filter low-relevance chunks
+                cosine_threshold=0.35,  # Filter low-relevance chunks
+                document_ids=document_ids  # Apply document scope
             )
 
             # Fallback to cosine-only if FTS5 fails
