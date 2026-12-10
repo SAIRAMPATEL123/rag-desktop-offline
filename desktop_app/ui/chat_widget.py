@@ -4,10 +4,11 @@ Token-by-token streaming with cancel support and source citations
 """
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTextEdit, QTextBrowser,
-    QPushButton, QScrollArea, QLabel, QFrame, QFileDialog, QMessageBox, QSizePolicy, QApplication
+    QPushButton, QScrollArea, QLabel, QFrame, QFileDialog, QMessageBox, QSizePolicy, QApplication,
+    QMenu
 )
 from PyQt6.QtCore import Qt, QThreadPool, pyqtSlot, pyqtSignal, QSize, QTimer
-from PyQt6.QtGui import QTextCursor, QFont, QTextOption, QTextDocument
+from PyQt6.QtGui import QTextCursor, QFont, QTextOption, QTextDocument, QAction
 import threading
 from pathlib import Path
 from loguru import logger
@@ -383,6 +384,7 @@ class ChatWidget(QWidget):
         self.token_buffer = ""  # Buffer tokens for 120ms flush
         self.token_buffer_timer = None  # Timer for flushing buffer
         self._scroll_end_timer = None  # Timer for scroll inactivity detection
+        self.scoped_document_ids = None  # Document scope for queries (None = all documents)
 
         self._setup_ui()
 
@@ -504,8 +506,57 @@ class ChatWidget(QWidget):
         """)
         input_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         input_layout = QVBoxLayout(input_frame)
-        input_layout.setContentsMargins(32, 12, 32, 12)
-        input_layout.setSpacing(0)
+        input_layout.setContentsMargins(32, 10, 32, 10)
+        input_layout.setSpacing(6)
+
+        # === Document Scope Selector ===
+        self.scope_frame = QFrame()
+        self.scope_frame.setStyleSheet("""
+            QFrame {
+                background-color: #F9FAFB;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+            }
+        """)
+        self.scope_frame.setMaximumHeight(32)
+        scope_layout = QHBoxLayout(self.scope_frame)
+        scope_layout.setContentsMargins(8, 3, 8, 3)
+        scope_layout.setSpacing(6)
+
+        # Scope button (clickable pill on left side)
+        self.scope_toggle_btn = QPushButton("Scope: All Documents ▾")
+        self.scope_toggle_btn.setFixedHeight(26)
+        self.scope_toggle_btn.setStyleSheet("""
+            QPushButton {
+                background-color: transparent;
+                color: #6B7280;
+                font-weight: 500;
+                border: 1px solid #E5E7EB;
+                border-radius: 4px;
+                padding: 4px 10px;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background-color: #F3F4F6;
+                color: #374151;
+            }
+        """)
+        self.scope_toggle_btn.clicked.connect(self._on_scope_menu)
+        scope_layout.addWidget(self.scope_toggle_btn)
+
+        # Container for selected document pills
+        self.scope_pills_layout = QHBoxLayout()
+        self.scope_pills_layout.setContentsMargins(0, 0, 0, 0)
+        self.scope_pills_layout.setSpacing(6)
+        scope_layout.addLayout(self.scope_pills_layout)
+
+        scope_layout.addStretch()
+
+        # Always visible (scope selector is always shown)
+        input_layout.addWidget(self.scope_frame)
+
+        # Track document ID to name mapping
+        self.document_id_to_name = {}
 
         # Input + Send button row
         input_row = QHBoxLayout()
@@ -821,7 +872,8 @@ class ChatWidget(QWidget):
             self.rag_engine,
             question,
             self.current_session_id,
-            self.cancel_event
+            self.cancel_event,
+            document_ids=self.scoped_document_ids
         )
 
         # Connect signals
@@ -1108,3 +1160,154 @@ class ChatWidget(QWidget):
         except Exception as e:
             logger.error(f"Failed to create new chat: {e}")
             return None
+
+    def _on_scope_menu(self):
+        """Show document selection menu"""
+        from PyQt6.QtCore import QPoint
+
+        menu = QMenu(self)
+        menu.setStyleSheet("""
+            QMenu {
+                background-color: #FFFFFF;
+                color: #1E293B;
+                border: 1px solid #E2E8F0;
+                border-radius: 8px;
+                padding: 4px;
+            }
+            QMenu::item {
+                color: #1E293B;
+                padding: 6px 14px 6px 26px;
+                border-radius: 4px;
+                background-color: transparent;
+            }
+            QMenu::item:selected {
+                background-color: #EEF2FF;
+                color: #0F172A;
+            }
+            QMenu::indicator {
+                width: 14px;
+                height: 14px;
+                left: 6px;
+            }
+        """)
+
+        # Get all indexed documents
+        try:
+            documents = self.rag_engine.db.get_all_documents()
+            self.document_id_to_name = {doc.id: doc.filename for doc in documents}
+
+            # "All Documents (Clear Scope)" at top
+            clear_action = menu.addAction("All Documents (Clear Scope)")
+            clear_action.triggered.connect(lambda: self._set_scope(None))
+            menu.addSeparator()
+
+            # Checkable document items
+            for doc in documents:
+                action = menu.addAction(Path(doc.filename).name)
+                action.setCheckable(True)
+                # Mark as checked if currently selected
+                if self.scoped_document_ids and doc.id in self.scoped_document_ids:
+                    action.setChecked(True)
+                action.triggered.connect(lambda checked, doc_id=doc.id: self._toggle_document_scope(doc_id))
+
+            # Show menu upward above the button
+            button_global_pos = self.scope_toggle_btn.mapToGlobal(QPoint(0, 0))
+            menu_height = menu.sizeHint().height()
+            menu_pos = QPoint(button_global_pos.x(), button_global_pos.y() - menu_height)
+            menu.exec(menu_pos)
+
+        except Exception as e:
+            logger.error(f"Failed to load documents: {e}")
+            menu.addAction(f"Error loading documents: {e}")
+
+    def _toggle_document_scope(self, doc_id: int):
+        """Toggle document in scope"""
+        if self.scoped_document_ids is None:
+            # Start new scope with this doc
+            self._set_scope([doc_id])
+        elif doc_id in self.scoped_document_ids:
+            # Remove doc from scope
+            new_ids = [d for d in self.scoped_document_ids if d != doc_id]
+            self._set_scope(new_ids if new_ids else None)
+        else:
+            # Add doc to scope
+            self._set_scope(self.scoped_document_ids + [doc_id])
+
+    def _set_scope(self, document_ids):
+        """Set document scope and update UI"""
+        self.scoped_document_ids = document_ids
+
+        # Clean up pills
+        while self.scope_pills_layout.count() > 0:
+            item = self.scope_pills_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if document_ids is None or len(document_ids) == 0:
+            # All documents or no selection
+            self.scope_toggle_btn.setText("Scope: All Documents ▾")
+        else:
+            # Prune stale IDs (documents that were deleted)
+            current_doc_ids = {doc.id for doc in self.rag_engine.db.get_all_documents()}
+            self.scoped_document_ids = [d for d in document_ids if d in current_doc_ids]
+
+            if not self.scoped_document_ids:
+                self.scope_toggle_btn.setText("Scope: All Documents ▾")
+            else:
+                self.scope_toggle_btn.setText("Scope: ")
+
+                # Add pill badges for selected documents
+                for doc_id in self.scoped_document_ids:
+                    doc_name = self.document_id_to_name.get(doc_id, f"Doc {doc_id}")
+                    short_name = Path(doc_name).name
+                    if len(short_name) > 20:
+                        short_name = short_name[:17] + "..."
+
+                    # Create removable pill
+                    pill_frame = QFrame()
+                    pill_frame.setStyleSheet("""
+                        QFrame {
+                            background-color: #DBEAFE;
+                            border: 1px solid #93C5FD;
+                            border-radius: 4px;
+                            padding: 2px 6px;
+                        }
+                    """)
+                    pill_layout = QHBoxLayout(pill_frame)
+                    pill_layout.setContentsMargins(4, 2, 2, 2)
+                    pill_layout.setSpacing(4)
+
+                    # Pill text
+                    pill_text = QLabel(f"📄 {short_name}")
+                    pill_text.setStyleSheet("""
+                        QLabel {
+                            color: #0369A1;
+                            font-size: 11px;
+                            font-weight: 500;
+                            background: transparent;
+                        }
+                    """)
+                    pill_layout.addWidget(pill_text)
+
+                    # Remove button
+                    remove_btn = QPushButton("×")
+                    remove_btn.setFixedSize(14, 14)
+                    remove_btn.setStyleSheet("""
+                        QPushButton {
+                            background: transparent;
+                            color: #0369A1;
+                            border: none;
+                            font-weight: bold;
+                            font-size: 10px;
+                            padding: 0px;
+                        }
+                        QPushButton:hover {
+                            color: #0C4A6E;
+                        }
+                    """)
+                    remove_btn.clicked.connect(lambda _, did=doc_id: self._toggle_document_scope(did))
+                    pill_layout.addWidget(remove_btn)
+
+                    self.scope_pills_layout.addWidget(pill_frame)
+
+        logger.debug(f"Scope updated: {self.scoped_document_ids}")

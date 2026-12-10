@@ -451,7 +451,7 @@ class SQLiteManager:
 
     def search_hybrid(self, query: str, query_embedding: np.ndarray,
                      top_k: int = 20, bm25_weight: float = 0.5,
-                     cosine_threshold: float = 0.35) -> List[Tuple[Chunk, float]]:
+                     cosine_threshold: float = 0.35, document_ids: Optional[List[int]] = None) -> List[Tuple[Chunk, float]]:
         """
         Hybrid search combining FTS5 BM25 and cosine similarity using RRF
         Filters out low-relevance chunks to prevent multi-document noise
@@ -462,6 +462,7 @@ class SQLiteManager:
             top_k: Number of results to return
             bm25_weight: Weight for BM25 in RRF (0-1, default 0.5 for equal weighting)
             cosine_threshold: Minimum cosine similarity threshold (0.35 default)
+            document_ids: Optional list of document IDs to filter to (None = all documents)
 
         Returns:
             List of (Chunk, score) tuples sorted by combined score
@@ -481,14 +482,23 @@ class SQLiteManager:
                 fts_query = " ".join(f'"{token}"' for token in tokens)
 
                 try:
-                    cursor.execute("""
+                    # Build WHERE clause for document filtering
+                    if document_ids:
+                        placeholders = ','.join('?' * len(document_ids))
+                        where_clause = f"AND chunks.document_id IN ({placeholders})"
+                        query_params = (fts_query, *document_ids, top_k * 2)
+                    else:
+                        where_clause = ""
+                        query_params = (fts_query, top_k * 2)
+
+                    cursor.execute(f"""
                         SELECT chunks.*, chunks_fts.rank as bm25_score
                         FROM chunks_fts
                         JOIN chunks ON chunks.id = chunks_fts.rowid
-                        WHERE chunks_fts MATCH ?
+                        WHERE chunks_fts MATCH ? {where_clause}
                         ORDER BY rank
                         LIMIT ?
-                    """, (fts_query, top_k * 2))  # Fetch more for RRF
+                    """, query_params)  # Fetch more for RRF
 
                     for idx, row in enumerate(cursor.fetchall()):
                         chunk = self._row_to_chunk(row)
@@ -501,7 +511,11 @@ class SQLiteManager:
                 logger.warning("No valid tokens for FTS5, skipping BM25")
 
             # 2. Cosine similarity search (all chunks, with threshold filtering)
-            cursor.execute("SELECT * FROM chunks")
+            if document_ids:
+                placeholders = ','.join('?' * len(document_ids))
+                cursor.execute(f"SELECT * FROM chunks WHERE document_id IN ({placeholders})", document_ids)
+            else:
+                cursor.execute("SELECT * FROM chunks")
 
             cosine_results = {}
             similarities = []

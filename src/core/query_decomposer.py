@@ -60,6 +60,44 @@ class QueryDecomposer:
         logger.info(f"Decomposed '{question[:50]}...' into {len(results)} sub-queries")
         return results
 
+    def parse_at_mentions(self, question: str) -> tuple[str, List[int]]:
+        """
+        Parse @filename mentions in question and resolve to document_ids
+        Returns: (cleaned_question, document_ids)
+
+        Examples:
+        - "@report.pdf How many bugs?" -> ("How many bugs?", [doc_id])
+        - "@my tasks Count by Status" -> ("Count by Status", [doc_id])
+        """
+        # Find all @mentions (quoted or unquoted)
+        # Pattern: @"filename.ext" or @filename
+        mention_pattern = r'@"([^"]+)"|@(\S+)'
+        mentions = re.findall(mention_pattern, question)
+
+        if not mentions:
+            return question, []
+
+        # Get all indexed documents
+        all_docs = self.db.get_all_documents()
+        matched_doc_ids = []
+
+        for quoted_name, unquoted_name in mentions:
+            mention_text = quoted_name or unquoted_name
+            mention_lower = mention_text.lower()
+
+            # Find matching document (exact match or case-insensitive substring)
+            for doc in all_docs:
+                doc_lower = doc.filename.lower()
+                if doc_lower == mention_lower or mention_lower in doc_lower:
+                    if doc.id not in matched_doc_ids:
+                        matched_doc_ids.append(doc.id)
+                    break
+
+        # Remove all @mentions from question
+        cleaned_question = re.sub(mention_pattern, '', question).strip()
+
+        return cleaned_question, matched_doc_ids
+
     def _has_dependent_pronoun(self, text: str) -> bool:
         """
         Check if text starts with a dependent pronoun (its, their, his, her, it, they, that, this)
