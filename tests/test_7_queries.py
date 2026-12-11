@@ -186,6 +186,48 @@ for idx, (query, expected) in enumerate(test_queries, 1):
             'error': str(e)
         })
 
+# DOCUMENT OVERVIEW TESTS (including fuzzy matching regression)
+print("\n" + "=" * 100)
+print("  DOCUMENT OVERVIEW TESTS (with Fuzzy Matching)")
+print("=" * 100)
+
+overview_tests = [
+    {"query": "What information do you have", "test_name": "Standard: information", "expect_overview": True},
+    {"query": "What data is here", "test_name": "Standard: data", "expect_overview": True},
+    {"query": "What info do I have", "test_name": "Standard: info", "expect_overview": True},
+    {"query": "what ifno youhave", "test_name": "FUZZY: merged words 'ifno youhave' matches 'info you have'", "expect_overview": True},
+    {"query": "What is the capital of France", "test_name": "NEGATIVE: should NOT trigger overview", "expect_overview": False},
+]
+
+overview_pass = 0
+for test in overview_tests:
+    try:
+        response = rag_engine.query(test["query"])
+        answer = response.answer.lower()
+
+        # Check if response is a true overview (formatted list of documents) or just semantic
+        # True overview has "available documents" or starts with bullet points showing files
+        is_overview = ("available documents" in answer or
+                      ("uploaded the following documents" in answer) or
+                      ("xlsx" in answer and "(" in answer))
+
+        # Negative test: should NOT return overview for non-overview queries
+        if not test["expect_overview"] and not is_overview:
+            print(f"[OK] {test['test_name']}")
+            print(f"     Correctly did NOT return overview: {answer[:60]}...")
+            overview_pass += 1
+        # Positive test: should return overview
+        elif test["expect_overview"] and is_overview:
+            print(f"[OK] {test['test_name']}")
+            print(f"     Overview detected: {answer[:60]}...")
+            overview_pass += 1
+        else:
+            status = "overview" if is_overview else "non-overview"
+            print(f"[XX] {test['test_name']}")
+            print(f"     Got {status} response (expected {'overview' if test['expect_overview'] else 'non-overview'}): {answer[:60]}...")
+    except Exception as e:
+        print(f"[XX] {test['test_name']} -> Error: {str(e)[:60]}")
+
 # Summary
 print("\n" + "=" * 100)
 print("  SUMMARY")
@@ -197,11 +239,12 @@ tabular_count = sum(1 for r in results_summary if r.get('type') == 'tabular')
 print(f"Total queries: {len(test_queries)}")
 print(f"Successful: {successful}/{len(test_queries)}")
 print(f"Routed to TabularQueryEngine: {tabular_count}/{len(test_queries)}")
+print(f"Document Overview: {overview_pass}/{len(overview_tests)} passed")
 
-if successful == len(test_queries):
-    print("\n[PASS] All 7 queries completed successfully!")
+if successful == len(test_queries) and overview_pass == len(overview_tests):
+    print("\n[PASS] All 7 queries and overview tests completed successfully!")
 else:
-    print(f"\n[FAIL] {len(test_queries) - successful} queries failed")
+    print(f"\n[FAIL] Some queries or overview tests failed")
     for r in results_summary:
         if not r['success']:
             print(f"  Query {r['query_num']}: {r.get('error', 'Unknown error')}")

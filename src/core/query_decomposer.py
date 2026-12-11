@@ -5,6 +5,7 @@ Detects multi-clause user prompts and classifies sub-queries into tabular or sem
 import re
 from typing import List, Dict, Any, Optional
 from loguru import logger
+from difflib import SequenceMatcher
 
 
 class QueryDecomposer:
@@ -182,15 +183,37 @@ class QueryDecomposer:
 
     def _classify_question(self, question: str) -> str:
         """
-        Classify as 'tabular_exact' or 'rag_semantic'
+        Classify as 'tabular_exact', 'document_overview', or 'rag_semantic'
         """
         lower_q = question.lower().strip()
+
+        # Document overview patterns (what documents/files do you have)
+        # First try strict patterns
+        overview_patterns = [
+            r'\b(what\s+(?:info|information|data|documents|files|do\s+you\s+have)|what\s+.*\s+do\s+you\s+have)',
+            r'\b(what\s+can\s+you\s+tell\s+me|what\s+have\s+you\s+got)',
+            r'\bwhat\s+.*\s+available',
+        ]
+
+        for pattern in overview_patterns:
+            if re.search(pattern, lower_q, re.IGNORECASE):
+                return 'document_overview'
+
+        # If no strict pattern match, try fuzzy matching for typos/merged words
+        if self._fuzzy_match_intent(lower_q, ['info', 'information', 'data', 'available']):
+            return 'document_overview'
 
         # Tabular patterns (high confidence indicators)
         tabular_patterns = [
             # Aggregation queries (COUNT, GROUP BY, SUM, AVG)
             r'\b(how many|count|how much|total|sum|average|avg|group by|breakdown)\b',  # Aggregations
             r'\bby\s+\w+',  # "by <column>" pattern
+
+            # Value-only COUNT queries: "how many X are <value>" without explicit column name
+            r'\b(how many|count)\s+\w+\s+(?:is|are)\s+',  # e.g., "how many bugs are Ready to PROD?"
+
+            # IDs-only queries: "give me IDs for X", "list ticket IDs", "show keys" (including plurals)
+            r'\b(?:give|show|list|get|fetch)\s+(?:me\s+)?(?:just\s+)?(?:the\s+)?(?:ticket\s+|issue\s+)?(ids?|keys?)',
 
             # Explicit filtering patterns
             r'\b(all|show|list|get|find)\b.*\b(where|with|having)\b',  # "show X where"
@@ -208,6 +231,11 @@ class QueryDecomposer:
 
             # ID patterns (like IM-1320, AI-12196)
             r'\b[A-Z]+[\-][0-9]+\b',  # Exact ID lookups
+
+            # Person/assignment queries: expanded activity verbs
+            r'\b(?:working\s+on|working\s+at|assigned\s+to|assigned|on\s+what.*working|what\s+.*\s+doing|what\s+.*\s+handling|what\s+.*\s+work)\b',
+            r"'s\s+(?:tasks|work|bugs|tickets|issues)",  # "<name>'s tasks"
+            r'\b(?:who\s+is|tell\s+me\s+about|show)\s+',  # "who is <name>", "tell me about <name>"
         ]
 
         for pattern in tabular_patterns:
@@ -215,6 +243,58 @@ class QueryDecomposer:
                 return 'tabular_exact'
 
         return 'rag_semantic'
+
+    @staticmethod
+    @staticmethod
+    def _fuzzy_match_intent(text: str, keywords: list) -> bool:
+        """
+        Fuzzy match keywords using difflib.SequenceMatcher for typos, merged words, transpositions.
+        Handles: "what ifno youhave" → "what info you have" via similarity matching.
+        Only triggers on short queries (<= 8 words) to avoid false positives.
+        Threshold: >= 0.78 similarity.
+        """
+        lower_text = text.lower().strip()
+
+        # Quick check: exact keyword presence
+        if any(kw in lower_text for kw in keywords):
+            return True
+
+        # Guard: only apply fuzzy matching to short queries (avoid false positives)
+        word_count = len(lower_text.split())
+        if word_count > 8:
+            return False
+
+        # Canonical overview phrases to match against
+        canonical_phrases = [
+            'what info do you have',
+            'what information do you have',
+            'what info you have',
+            'what data do you have',
+            'what documents do you have',
+            'what files do you have',
+            'whats in my docs',
+        ]
+
+        # Compare query against canonical phrases using two strategies:
+        # 1. Raw lowercase comparison (preserves word boundaries)
+        # 2. Whitespace-stripped comparison (catches merged words like "whatifnoyouhave")
+        for canonical in canonical_phrases:
+            # Strategy 1: Raw text similarity (higher threshold to avoid false positives)
+            ratio = SequenceMatcher(None, lower_text, canonical).ratio()
+            if ratio >= 0.85:
+                logger.debug(f"Fuzzy match (raw): '{lower_text}' vs '{canonical}' (ratio: {ratio:.2f})")
+                return True
+
+            # Strategy 2: Whitespace-stripped similarity (catches "whatifnoyouhave")
+            # Only use stripped matching if text is very similar when spaces removed
+            stripped_text = re.sub(r'\s+', '', lower_text)
+            stripped_canonical = re.sub(r'\s+', '', canonical)
+            ratio_stripped = SequenceMatcher(None, stripped_text, stripped_canonical).ratio()
+            if ratio_stripped >= 0.80:
+                logger.debug(f"Fuzzy match (stripped): '{stripped_text}' vs '{stripped_canonical}' (ratio: {ratio_stripped:.2f})")
+                return True
+
+        return False
 
     def _extract_intent(self, question: str) -> str:
         """Extract intent type from question"""

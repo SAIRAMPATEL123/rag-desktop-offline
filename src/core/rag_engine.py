@@ -476,8 +476,57 @@ class RAGEngine:
                 cancel_event, stream_callback
             )
 
-        # Single query - check if tabular, otherwise use RAG pipeline
-        if sub_queries and sub_queries[0]['type'] == 'tabular_exact':
+        # Single query - check if document_overview, tabular, otherwise use RAG pipeline
+        if sub_queries and sub_queries[0]['type'] == 'document_overview':
+            # Return document overview summary
+            try:
+                all_docs = self.db.get_all_documents()
+                if not all_docs:
+                    answer = "No documents have been uploaded yet."
+                else:
+                    doc_lines = []
+                    for doc in all_docs:
+                        if doc.status == 'indexed':
+                            file_type = doc.file_type.upper() if doc.file_type else "File"
+                            doc_info = f"**{doc.filename}** ({file_type}"
+
+                            # Add sheet info for spreadsheets
+                            try:
+                                schemas = self.db.get_spreadsheet_schemas(doc.id)
+                                if schemas:
+                                    sheet_names = ", ".join(s['sheet_name'] for s in schemas)
+                                    doc_info += f", sheets: {sheet_names}"
+                            except:
+                                pass
+
+                            # Add page/chunk count
+                            if doc.page_count:
+                                doc_info += f", {doc.page_count} pages"
+
+                            doc_info += ")"
+                            doc_lines.append(doc_info)
+
+                    if doc_lines:
+                        answer = "**Available Documents:**\n\n" + "\n".join(f"• {line}" for line in doc_lines)
+                    else:
+                        answer = "No indexed documents found."
+
+                response = RAGResponse(
+                    question=question,
+                    answer=answer,
+                    sources=[],
+                    cancelled=False
+                )
+
+                if session_id:
+                    self._store_chat_message(session_id, question, answer, [])
+
+                return response
+            except Exception as e:
+                logger.error(f"Failed to get document overview: {e}")
+                # Fall through to normal pipeline
+
+        elif sub_queries and sub_queries[0]['type'] == 'tabular_exact':
             # Route single tabular query to TabularQueryEngine
             try:
                 # First check if this is an aggregation query
@@ -517,11 +566,23 @@ class RAGEngine:
                             # Combine counts from all documents
                             combined_total = sum(r.get('total', 0) for r in all_agg_results)
                             combined_per_sheet = {}
+                            # For filter label, find the first non-empty one
+                            combined_filter = 'no filters'
                             for agg_result in all_agg_results:
+                                if not combined_filter.startswith('no filters') and agg_result.get('filter_applied'):
+                                    combined_filter = agg_result.get('filter_applied')
+                                    break
                                 for sheet, count in agg_result.get('per_sheet', {}).items():
                                     combined_per_sheet[sheet] = combined_per_sheet.get(sheet, 0) + count
 
-                            answer = f"""**Count Result ({all_agg_results[0].get('filter_applied', 'no filters')}):**
+                            # For value-only counts, prefer the filter_applied that has a column detected
+                            for agg_result in all_agg_results:
+                                filter_label = agg_result.get('filter_applied', '')
+                                if filter_label and ' = ' in filter_label:  # Has "Column = Value" format
+                                    combined_filter = filter_label
+                                    break
+
+                            answer = f"""**Count Result ({combined_filter}):**
 - **Total:** {combined_total} rows
 
 **Per Sheet:**"""
@@ -597,9 +658,9 @@ class RAGEngine:
                             formatted_lines.append("")
                         formatted = f"Found {len(all_results)} matching rows:\n\n" + "\n".join(formatted_lines)
                     else:
-                        # Single document: use standard formatting
+                        # Single document: use standard formatting with intent-aware modes
                         doc_name = all_results[0]['document_name']
-                        formatted = self.tabular_engine.format_results_as_text(all_results, doc_name)
+                        formatted = self.tabular_engine.format_results_as_text(all_results, doc_name, question=question)
 
                     response = RAGResponse(
                         question=question,
