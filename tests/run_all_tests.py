@@ -107,16 +107,18 @@ def run_all_tests() -> bool:
     print("  STEP 2: RUN ALL TEST SUITES")
     print("=" * 80)
 
-    # List of test files to run
+    # List of test files to run (in consistent order)
     test_files = [
-        "test_rag_accuracy.py",
-        "test_query_decomposer.py",
-        "test_excel_csv.py",
-        "test_multisheet_aggregation.py",
-        "test_7_queries.py",
-        "test_tabular_aggregations.py",
-        "test_doc_scoping.py",
-        "test_e2e_real.py",
+        "test_smoke.py",                 # Smoke test: basic SQLite + FTS5
+        "test_rag_accuracy.py",          # F2 Chunking boundaries
+        "test_query_decomposer.py",      # Query decomposition
+        "test_excel_csv.py",             # Document parsing
+        "test_multisheet_aggregation.py", # Multi-sheet aggregations
+        "test_7_queries.py",             # End-to-end query pipeline
+        "test_tabular_aggregations.py",  # Tabular filtering & person matching
+        "test_doc_scoping.py",           # F7 Document scoping (@filename edge cases)
+        "test_output_formatting.py",     # R10 Output formatting + F7.1 Natural queries
+        "test_e2e_real.py",              # Full end-to-end with real models
     ]
 
     results = []

@@ -154,15 +154,61 @@ try:
 except Exception as e:
     print(f"[XX] Error: {str(e)[:60]}")
 
-# TEST 3: @filename parsing
-print("\n[5/6] Testing @FILENAME MENTION PARSING...")
+# TEST 3: @filename parsing with edge cases (F7)
+print("\n[5/6] Testing @FILENAME MENTION PARSING (F7 EDGE CASES)...")
+
+# Create test file with spaces in name for edge case testing
+test_file_spaces = Path(tempfile.gettempdir()) / f"my tasks_{os.getpid()}.xlsx"
+wb_spaces = Workbook()
+ws_spaces = wb_spaces.active
+ws_spaces.title = "Tasks"
+ws_spaces.append(["Task ID", "Status", "Priority", "Assignee"])
+ws_spaces.append(["SP-001", "Open", "High", "Sam"])
+wb_spaces.save(str(test_file_spaces))
+
+try:
+    doc_spaces_id, _ = rag.ingest_document(str(test_file_spaces))
+except:
+    doc_spaces_id = None
+
 at_mention_tests = [
     {
         "question": f"@alpha_tasks Count tasks by Status",
         "expected_doc_ids": [doc_a_id],
         "test_name": "@filename basic parsing",
+    },
+    {
+        "question": f"@nonexistent_file What is in here",
+        "expected_doc_ids": [],
+        "test_name": "@filename unknown graceful handling",
+        "should_fail_gracefully": True,
+    },
+    {
+        "question": f"@alpha_tasks @beta_issues Count all tasks",
+        "expected_doc_ids": [doc_a_id, doc_b_id],
+        "test_name": "@filename multi-doc scope combining",
     }
 ]
+
+# Add spaces test - filename parsing should work with spaces
+if doc_spaces_id:
+    at_mention_tests.extend([
+        {
+            "question": f"@my_tasks Count tasks",
+            "expected_doc_ids": [doc_spaces_id],
+            "test_name": "@filename with spaces in name (F7 edge case)",
+        },
+        {
+            "question": f"@my tasks Count tasks",
+            "expected_doc_ids": [doc_spaces_id],
+            "test_name": "@filename literal spaces (F7 edge case)",
+        },
+        {
+            "question": f'@"my tasks_{os.getpid()}.xlsx" Count tasks',
+            "expected_doc_ids": [doc_spaces_id],
+            "test_name": "@filename quoted with full extension (F7 edge case)",
+        },
+    ])
 
 at_mention_pass = 0
 for test in at_mention_tests:
@@ -174,7 +220,15 @@ for test in at_mention_tests:
         # Check doc_ids match
         ids_match = set(doc_ids) == set(test["expected_doc_ids"])
 
-        if has_no_mention and ids_match:
+        should_fail = test.get("should_fail_gracefully", False)
+        is_optional = test.get("optional", False)
+
+        if should_fail:
+            # For graceful handling, just check that it doesn't crash
+            print(f"[OK] {test['test_name']} (handled gracefully)")
+            print(f"     Cleaned: '{cleaned}', DocIDs: {doc_ids}")
+            at_mention_pass += 1
+        elif has_no_mention and ids_match:
             print(f"[OK] {test['test_name']}")
             print(f"     Cleaned: '{cleaned}', DocIDs: {doc_ids}")
             at_mention_pass += 1
