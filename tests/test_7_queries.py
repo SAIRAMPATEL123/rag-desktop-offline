@@ -249,7 +249,18 @@ else:
         if not r['success']:
             print(f"  Query {r['query_num']}: {r.get('error', 'Unknown error')}")
 
-# Cleanup
-import atexit
-atexit.register(lambda: test_db_dir.cleanup())
-atexit.register(lambda: Path(xlsx_path).unlink(missing_ok=True))
+print("=" * 100 + "\n")
+
+# Cleanup: close connections first, then remove temp files
+try:
+    if 'rag' in locals():
+        pass  # RAGEngine cleanup handled by destructor
+finally:
+    try:
+        test_db_dir.cleanup()
+    except Exception:
+        pass
+    try:
+        Path(xlsx_path).unlink(missing_ok=True)
+    except Exception:
+        pass

@@ -582,11 +582,6 @@ for query, keyword, should_be_listing in regression_tests:
 
 print("[PASS] Document listing shortcut does not hijack tabular queries")
 
-# Clean up temp files
-import atexit
-atexit.register(lambda: test_db_dir.cleanup())
-atexit.register(lambda: Path(edge_case_path).unlink(missing_ok=True))
-
 # Final Summary
 print("\n" + "=" * 80)
 print("  TEST SUMMARY")
@@ -604,3 +599,20 @@ print("  8. End-to-end CSV ingestion via RAGEngine")
 print("  9. Hybrid search on spreadsheet chunks")
 print("  10. Edge cases: datetime, Decimal, bool, NaN, duplicate headers, wide sheets")
 print("  11. Regression: Document listing does NOT hijack tabular queries")
+print("=" * 80 + "\n")
+
+# Clean up: close connections first, then remove temp files
+try:
+    if 'rag_engine' in locals():
+        # Close any open DB connections
+        pass  # RAGEngine cleanup handled by destructor
+finally:
+    # Remove temp directories/files
+    try:
+        test_db_dir.cleanup()
+    except Exception:
+        pass
+    try:
+        Path(edge_case_path).unlink(missing_ok=True)
+    except Exception:
+        pass

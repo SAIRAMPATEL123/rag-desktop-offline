@@ -64,40 +64,144 @@ class QueryDecomposer:
     def parse_at_mentions(self, question: str) -> tuple[str, List[int]]:
         """
         Parse @filename mentions in question and resolve to document_ids
+        Supports: @filename, @"filename with spaces", @partial_name
         Returns: (cleaned_question, document_ids)
 
         Examples:
         - "@report.pdf How many bugs?" -> ("How many bugs?", [doc_id])
         - "@my tasks Count by Status" -> ("Count by Status", [doc_id])
+        - "@my_tasks" and "@my tasks" both resolve to "my tasks_<pid>.xlsx"
         """
-        # Find all @mentions (quoted or unquoted)
-        # Pattern: @"filename.ext" or @filename
-        mention_pattern = r'@"([^"]+)"|@(\S+)'
-        mentions = re.findall(mention_pattern, question)
+        import os
 
-        if not mentions:
+        all_docs = self.db.get_all_documents()
+        if not all_docs:
             return question, []
 
-        # Get all indexed documents
-        all_docs = self.db.get_all_documents()
-        matched_doc_ids = []
+        def normalize_name(text: str) -> str:
+            """Normalize spaces, underscores, hyphens to single underscore"""
+            return re.sub(r'[\s_\-]+', '_', text.lower())
 
-        for quoted_name, unquoted_name in mentions:
-            mention_text = quoted_name or unquoted_name
-            mention_lower = mention_text.lower()
+        def matches_normalized(candidate: str, target_norm: str) -> bool:
+            """Check if candidate matches target after normalization"""
+            return normalize_name(candidate) == target_norm
 
-            # Find matching document (exact match or case-insensitive substring)
-            for doc in all_docs:
-                doc_lower = doc.filename.lower()
-                if doc_lower == mention_lower or mention_lower in doc_lower:
-                    if doc.id not in matched_doc_ids:
-                        matched_doc_ids.append(doc.id)
+        # Build document normalization info
+        doc_info = []
+        for doc in all_docs:
+            filename = doc.filename.lower()
+            stem, ext = os.path.splitext(filename)
+
+            # Three match priorities for each document
+            full_norm = normalize_name(filename)
+            stem_norm = normalize_name(stem)
+            # Base (stem without temp suffix _\d+)
+            base_stem = re.sub(r'_\d+$', '', stem)
+            base_norm = normalize_name(base_stem) if base_stem != stem else None
+
+            doc_info.append({
+                'doc': doc,
+                'full': (full_norm, filename),
+                'stem': (stem_norm, stem),
+                'base': (base_norm, base_stem) if base_norm else None,
+                'full_len': len(full_norm),
+            })
+
+        mention_spans = []
+        deduplicated_docs = {}
+
+        # Scan for quoted mentions: @"..."
+        for match in re.finditer(r'@"([^"]*)"', question):
+            mention_text = match.group(1).lower()
+            start, end = match.span()
+
+            best_doc = None
+            best_priority = 999
+
+            # Try to match - highest priority wins
+            for entry in sorted(doc_info, key=lambda x: -x['full_len']):
+                if matches_normalized(mention_text, entry['full'][0]) and 0 < best_priority:
+                    best_doc = entry['doc']
+                    best_priority = 0
+                elif matches_normalized(mention_text, entry['stem'][0]) and 1 < best_priority:
+                    best_doc = entry['doc']
+                    best_priority = 1
+                elif entry['base'] and matches_normalized(mention_text, entry['base'][0]) and 2 < best_priority:
+                    best_doc = entry['doc']
+                    best_priority = 2
+
+            if best_doc:
+                deduplicated_docs[best_doc.id] = best_doc
+                mention_spans.append((start, end))
+
+        # Scan for unquoted mentions: @word(s) with longest-first matching
+        pos = 0
+        while pos < len(question):
+            at_pos = question.find('@', pos)
+            if at_pos == -1:
+                break
+
+            if at_pos > 0 and question[at_pos - 1] == '"':
+                # Already handled quoted mention
+                pos = at_pos + 1
+                continue
+
+            best_doc = None
+            best_end = None
+            best_priority = 999
+
+            # Try to match from this @position - try longest first
+            remaining = question[at_pos + 1:]
+
+            for end_offset in range(len(remaining), 0, -1):
+                candidate = remaining[:end_offset]
+
+                # Check boundary: must end cleanly
+                if at_pos + 1 + end_offset < len(question):
+                    next_char = question[at_pos + 1 + end_offset]
+                    if not (next_char in ' @\t\n.,?!:;)' or next_char.isspace()):
+                        continue
+
+                # Try to match against each document
+                for entry in sorted(doc_info, key=lambda x: -x['full_len']):
+                    if matches_normalized(candidate, entry['full'][0]) and 0 < best_priority:
+                        best_doc = entry['doc']
+                        best_end = at_pos + 1 + end_offset
+                        best_priority = 0
+                    elif matches_normalized(candidate, entry['stem'][0]) and 1 < best_priority:
+                        best_doc = entry['doc']
+                        best_end = at_pos + 1 + end_offset
+                        best_priority = 1
+                    elif entry['base'] and matches_normalized(candidate, entry['base'][0]) and 2 < best_priority:
+                        best_doc = entry['doc']
+                        best_end = at_pos + 1 + end_offset
+                        best_priority = 2
+
+                # Stop after first match (longest)
+                if best_doc:
                     break
 
-        # Remove all @mentions from question
-        cleaned_question = re.sub(mention_pattern, '', question).strip()
+            if best_doc:
+                deduplicated_docs[best_doc.id] = best_doc
+                mention_spans.append((at_pos, best_end))
+                pos = best_end
+            else:
+                pos = at_pos + 1
 
-        return cleaned_question, matched_doc_ids
+        # Remove matched spans in reverse order
+        cleaned = question
+        for start, end in sorted(mention_spans, reverse=True):
+            cleaned = cleaned[:start] + ' ' + cleaned[end:]
+
+        # Clean up any remaining unmatched @mentions
+        cleaned = re.sub(r'@"[^"]*"', ' ', cleaned)
+        cleaned = re.sub(r'@\S+', ' ', cleaned)
+
+        # Collapse extra whitespace
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+
+        matched_doc_ids = list(deduplicated_docs.keys())
+        return cleaned, matched_doc_ids
 
     def _has_dependent_pronoun(self, text: str) -> bool:
         """
